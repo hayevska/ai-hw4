@@ -21,11 +21,14 @@ VAL_IDS_PATH = REPO_ROOT / "results" / "val_ids.txt"
 VAL_SIZE = 300
 VAL_SEED = 42
 
-_CANDIDATE_DIRS = (
-    Path("/kaggle/input") / COMPETITION,
-    REPO_ROOT / "data" / COMPETITION,
-    REPO_ROOT / "data",
-)
+KAGGLE_INPUT = Path("/kaggle/input")
+
+
+def _kaggle_dirs() -> list[Path]:
+    """Competition folders anywhere under /kaggle/input (the mount layout varies)."""
+    if not KAGGLE_INPUT.is_dir():
+        return []
+    return sorted(p.parent for p in KAGGLE_INPUT.glob(f"**/{COMPETITION}/train.csv"))
 
 
 def resolve_data_dir(data_dir: str | Path | None = None) -> Path:
@@ -35,7 +38,8 @@ def resolve_data_dir(data_dir: str | Path | None = None) -> Path:
         candidates.append(Path(data_dir))
     if os.environ.get("HW4_DATA_DIR"):
         candidates.append(Path(os.environ["HW4_DATA_DIR"]))
-    candidates.extend(_CANDIDATE_DIRS)
+    candidates.extend(_kaggle_dirs())
+    candidates.extend([REPO_ROOT / "data" / COMPETITION, REPO_ROOT / "data"])
     for path in candidates:
         if (path / "train.csv").is_file():
             return path
