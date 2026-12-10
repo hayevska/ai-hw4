@@ -24,7 +24,7 @@ KAGGLE_SETTINGS = (
     "attach the secret `HF_TOKEN` (Add-ons → Secrets)."
 )
 
-SETUP_CELL = f'''import glob, os, subprocess, sys
+SETUP_CELL = f'''import os, subprocess, sys
 
 REPO_URL = "{REPO_URL}"
 REPO_DIR = "/tmp/ai-hw4"
@@ -36,9 +36,9 @@ os.chdir(REPO_DIR)
 os.environ["PYTHONPATH"] = f"{{REPO_DIR}}/src"
 sys.path.insert(0, f"{{REPO_DIR}}/src")
 
-train_files = glob.glob("/kaggle/input/**/train.csv", recursive=True)
-assert train_files, "competition data is not attached"
-os.environ["HW4_DATA_DIR"] = os.path.dirname(train_files[0])
+from hw4.data import resolve_data_dir  # finds the competition folder under /kaggle/input
+
+os.environ["HW4_DATA_DIR"] = str(resolve_data_dir())
 os.environ["TQDM_DISABLE"] = "1"
 print("data:", os.environ["HW4_DATA_DIR"])
 print("repo:", subprocess.run(["git", "log", "-1", "--oneline"], capture_output=True, text=True).stdout)'''
@@ -49,6 +49,24 @@ SECRETS_CELL = '''try:
     print("HF_TOKEN loaded")
 except Exception as exc:
     print("HF_TOKEN not available:", type(exc).__name__)'''
+
+
+PIPELINE_CONFIG_CELL = """SMOKE = "{smoke}"  # "1": small run of every stage; "0": full run
+RESUME_DIR = ""  # optional: output folder of an earlier version (added as input) to continue from
+os.environ.update(SMOKE=SMOKE, HW4_OUT_DIR=OUT_DIR, HW4_BUDGET_HOURS="{hours}", HW4_RESUME_DIR=RESUME_DIR)
+gpu_list = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout
+os.environ["HW4_GPUS"] = str(max(1, gpu_list.count("GPU ")))
+print("SMOKE", SMOKE, "| budget h", os.environ["HW4_BUDGET_HOURS"], "| gpus", os.environ["HW4_GPUS"])"""
+
+SUMMARY_CELL = """import json
+
+summary = json.load(open(f"{OUT_DIR}/results/summary.json"))
+for name, acc in sorted(summary["val_accuracy"].items(), key=lambda kv: -kv[1])[:25]:
+    print(f"{acc:.4f}  {name}")
+print("chosen:", json.dumps(summary["chosen"], ensure_ascii=False)[:600])
+print("failures:", summary["failures"])
+for stage, record in summary["stages"].items():
+    print(stage, record.get("status"), record.get("minutes"))"""
 
 
 @dataclass
@@ -72,6 +90,22 @@ NOTEBOOKS = [
             "!pip list 2>/dev/null | grep -iE '^(torch|transformers|vllm|peft|trl|unsloth|accelerate|bitsandbytes) '",
             "!python -m pytest -q -p no:cacheprovider 2>&1 | tail -5",
         ],
+    ),
+    *(
+        NotebookSpec(
+            name=name,
+            title=title,
+            description=description,
+            run=[PIPELINE_CONFIG_CELL.format(smoke=smoke, hours=hours), "!python -m hw4.pipeline", SUMMARY_CELL],
+        )
+        for name, title, smoke, hours, description in (
+            ("10_pipeline_smoke", "10 Pipeline - SMOKE run", "1", "1",
+             "Every stage S0..S7 on tiny subsets (20 val / 30 train / 20 test rows, k=2, 4 SFT steps). "
+             "Target: under 30 minutes. Use *Save Version -> Save & Run All (Commit)*."),
+            ("10_overnight_pipeline", "10 Overnight pipeline", "0", "10",
+             "Full run of stages S0..S7 with a 10 h budget and per-stage time caps. "
+             "Use *Save Version -> Save & Run All (Commit)*; outputs land in /kaggle/working."),
+        )
     ),
 ]
 
