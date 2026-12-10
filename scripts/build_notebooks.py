@@ -24,23 +24,25 @@ KAGGLE_SETTINGS = (
     "attach the secret `HF_TOKEN` (Add-ons → Secrets)."
 )
 
-SETUP_CELL = f'''import os, subprocess, sys
+SETUP_CELL = f'''import os, shutil, subprocess, sys
 
 REPO_URL = "{REPO_URL}"
 REPO_DIR = "/tmp/ai-hw4"
 OUT_DIR = "/kaggle/working"
 
-if not os.path.isdir(REPO_DIR):
-    subprocess.run(["git", "clone", "--depth", "1", REPO_URL, REPO_DIR], check=True)
+shutil.rmtree(REPO_DIR, ignore_errors=True)  # always a fresh clone of the latest push
+subprocess.run(["git", "clone", "--depth", "1", REPO_URL, REPO_DIR], check=True)
 os.chdir(REPO_DIR)
 os.environ["PYTHONPATH"] = f"{{REPO_DIR}}/src"
 sys.path.insert(0, f"{{REPO_DIR}}/src")
 
 from hw4.data import resolve_data_dir  # finds the competition folder under /kaggle/input
 
+os.environ.pop("HW4_DATA_DIR", None)  # drop a stale value from an earlier run in this session
 os.environ["HW4_DATA_DIR"] = str(resolve_data_dir())
 os.environ["TQDM_DISABLE"] = "1"
 print("data:", os.environ["HW4_DATA_DIR"])
+print("python:", sys.version.split()[0], sys.executable)
 print("repo:", subprocess.run(["git", "log", "-1", "--oneline"], capture_output=True, text=True).stdout)'''
 
 SECRETS_CELL = '''try:
@@ -60,7 +62,10 @@ print("SMOKE", SMOKE, "| budget h", os.environ["HW4_BUDGET_HOURS"], "| gpus", os
 
 SUMMARY_CELL = """import json
 
-summary = json.load(open(f"{OUT_DIR}/results/summary.json"))
+summary_path = f"{OUT_DIR}/results/summary.json"
+if not os.path.exists(summary_path):
+    raise SystemExit(f"no {summary_path}: see {OUT_DIR}/pipeline.log and {OUT_DIR}/logs/")
+summary = json.load(open(summary_path))
 for name, acc in sorted(summary["val_accuracy"].items(), key=lambda kv: -kv[1])[:25]:
     print(f"{acc:.4f}  {name}")
 print("chosen:", json.dumps(summary["chosen"], ensure_ascii=False)[:600])
@@ -85,10 +90,10 @@ NOTEBOOKS = [
         description="Checks GPU, preinstalled torch/transformers/vllm versions and runs the CPU unit tests.",
         run=[
             "!nvidia-smi --query-gpu=name,memory.total --format=csv",
-            "!python -c \"import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda, "
+            "!{sys.executable} -c \"import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda, "
             "'gpus', torch.cuda.device_count())\"",
             "!pip list 2>/dev/null | grep -iE '^(torch|transformers|vllm|peft|trl|unsloth|accelerate|bitsandbytes) '",
-            "!python -m pytest -q -p no:cacheprovider 2>&1 | tail -5",
+            "!{sys.executable} -m pytest -q -p no:cacheprovider 2>&1 | tail -5",
         ],
     ),
     *(
@@ -96,7 +101,7 @@ NOTEBOOKS = [
             name=name,
             title=title,
             description=description,
-            run=[PIPELINE_CONFIG_CELL.format(smoke=smoke, hours=hours), "!python -m hw4.pipeline", SUMMARY_CELL],
+            run=[PIPELINE_CONFIG_CELL.format(smoke=smoke, hours=hours), "!{sys.executable} -m hw4.pipeline", SUMMARY_CELL],
         )
         for name, title, smoke, hours, description in (
             ("10_pipeline_smoke", "10 Pipeline - SMOKE run", "1", "1",

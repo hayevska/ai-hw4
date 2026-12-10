@@ -595,9 +595,13 @@ def write_experiment_log(ctx: Ctx) -> None:
 
 def restore(resume_dir: Path | None, root: Path) -> None:
     """Copy outputs of an earlier session (attached as Kaggle input) into the working dir."""
-    if resume_dir and resume_dir.is_dir():
-        shutil.copytree(resume_dir, root, dirs_exist_ok=True)
-        note(f"restored earlier outputs from {resume_dir}")
+    if resume_dir is None:
+        return
+    if not resume_dir.is_dir():
+        note(f"resume dir {resume_dir} not found, starting fresh")
+        return
+    shutil.copytree(resume_dir, root, dirs_exist_ok=True)
+    note(f"restored earlier outputs from {resume_dir}")
 
 
 def main() -> None:

@@ -1,9 +1,13 @@
 """Data loading and the fixed validation split.
 
 The data directory is resolved in this order: an explicit argument, the
-``HW4_DATA_DIR`` env var, the Kaggle competition input, ``data/<competition>``,
-``data/``.  The validation split is created once (300 rows, stratified by
-skill, seed 42) and then only read; ``results/val_ids.txt`` is the committed copy.
+``HW4_DATA_DIR`` env var (an error if it is set but wrong), a folder under
+``/kaggle/input`` found by a bounded search that follows symlinks (Kaggle mounts
+competitions at ``/kaggle/input/<slug>`` or ``/kaggle/input/competitions/<slug>``),
+then ``data/<competition>`` and ``data/`` in the repo.  A data folder must hold
+train.csv, test.csv and sample_submission.csv.  The validation split is created
+once (300 rows, stratified by skill, seed 42) and then only read;
+``results/val_ids.txt`` is the committed copy.
 """
 
 from __future__ import annotations
@@ -22,28 +26,51 @@ VAL_SIZE = 300
 VAL_SEED = 42
 
 KAGGLE_INPUT = Path("/kaggle/input")
+REQUIRED_FILES = ("train.csv", "test.csv", "sample_submission.csv")
+SEARCH_DEPTH = 4
 
 
-def _kaggle_dirs() -> list[Path]:
-    """Competition folders anywhere under /kaggle/input (the mount layout varies)."""
-    if not KAGGLE_INPUT.is_dir():
-        return []
-    return sorted(p.parent for p in KAGGLE_INPUT.glob(f"**/{COMPETITION}/train.csv"))
+def has_data(folder: Path) -> bool:
+    return all((folder / name).is_file() for name in REQUIRED_FILES)
 
 
-def resolve_data_dir(data_dir: str | Path | None = None) -> Path:
-    """Return the first directory that contains ``train.csv``."""
-    candidates: list[Path] = []
-    if data_dir is not None:
-        candidates.append(Path(data_dir))
-    if os.environ.get("HW4_DATA_DIR"):
-        candidates.append(Path(os.environ["HW4_DATA_DIR"]))
-    candidates.extend(_kaggle_dirs())
-    candidates.extend([REPO_ROOT / "data" / COMPETITION, REPO_ROOT / "data"])
-    for path in candidates:
-        if (path / "train.csv").is_file():
-            return path
-    raise FileNotFoundError(f"train.csv not found in any of: {[str(p) for p in candidates]}")
+def find_data_dirs(root: Path, max_depth: int = SEARCH_DEPTH) -> list[Path]:
+    """Folders under ``root`` holding all competition files; the competition slug sorts first.
+
+    Breadth-first over ``os.scandir`` so symlinked/mounted folders are followed
+    (``Path.glob("**")`` does not follow them); depth is bounded to avoid loops.
+    """
+    found: list[Path] = []
+    level = [root]
+    for _ in range(max_depth + 1):
+        next_level: list[Path] = []
+        for folder in level:
+            if has_data(folder):
+                found.append(folder)
+            try:
+                next_level.extend(sorted(Path(e.path) for e in os.scandir(folder) if e.is_dir()))
+            except OSError:
+                continue
+        level = next_level
+    return sorted(found, key=lambda p: (p.name != COMPETITION, str(p)))
+
+
+def resolve_data_dir(data_dir: str | Path | None = None, kaggle_root: Path = KAGGLE_INPUT) -> Path:
+    """Return the competition data folder (see the module docstring for the order)."""
+    explicit = data_dir if data_dir is not None else os.environ.get("HW4_DATA_DIR")
+    if explicit:
+        if not has_data(Path(explicit)):
+            raise FileNotFoundError(f"{explicit} (argument or HW4_DATA_DIR) lacks one of {REQUIRED_FILES}")
+        return Path(explicit)
+    candidates = find_data_dirs(kaggle_root) if kaggle_root.is_dir() else []
+    candidates += [d for d in (REPO_ROOT / "data" / COMPETITION, REPO_ROOT / "data") if has_data(d)]
+    if candidates:
+        return candidates[0]
+    listing = sorted(p.name for p in kaggle_root.iterdir())[:20] if kaggle_root.is_dir() else []
+    raise FileNotFoundError(
+        f"no folder with {REQUIRED_FILES} under {kaggle_root} (depth {SEARCH_DEPTH}) or {REPO_ROOT / 'data'}; "
+        f"{kaggle_root} contains: {listing}"
+    )
 
 
 def _read_csv(path: Path) -> pd.DataFrame:
