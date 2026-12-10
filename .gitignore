@@ -1,0 +1,23 @@
+# data and secrets
+data/
+*.env
+.env
+kaggle.json
+
+# run outputs and model weights
+outputs/
+*.safetensors
+*.bin
+*.pt
+*.gguf
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+build/
+
+# notebooks
+.ipynb_checkpoints/

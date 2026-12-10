@@ -1,0 +1,7 @@
+# Local (CPU) dependencies: data handling, tests, notebook generation, plots.
+# GPU dependencies (vllm / transformers / peft / unsloth) are installed inside the Kaggle notebooks.
+pandas>=2.0
+numpy>=1.26
+nbformat>=5.9
+matplotlib>=3.8
+pytest>=8.0

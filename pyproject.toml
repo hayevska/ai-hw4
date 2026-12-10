@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hw4"
+version = "0.1.0"
+description = "Ukrainian grade-5 math word problems with Gemma-3-4B / MamayLM (UCU AI HW4)"
+requires-python = ">=3.10"
+dependencies = ["pandas>=2.0", "numpy>=1.26"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

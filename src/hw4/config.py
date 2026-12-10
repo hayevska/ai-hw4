@@ -1,0 +1,67 @@
+"""Shared settings: model ids, run sizes (full vs SMOKE), generation defaults, paths."""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from hw4.data import REPO_ROOT
+
+SEED = 42
+MODELS = {
+    "gemma": "google/gemma-3-4b-it",
+    "mamay": "INSAIT-Institute/MamayLM-Gemma-3-4B-IT-v1.0",
+}
+TEACHER_MODEL = "Qwen/Qwen3-4B"
+
+MAX_NEW_TOKENS = 512
+MAX_MODEL_LEN = 2048
+SC_TEMPERATURE = 0.7
+SC_TOP_P = 1.0
+
+
+def setup_logging() -> None:
+    """Short single-line log records on stderr (the pipeline redirects them to files)."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")
+    for noisy in ("httpx", "urllib3", "filelock"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def is_smoke() -> bool:
+    return os.environ.get("SMOKE", "0") == "1"
+
+
+def out_dir() -> Path:
+    """Root for all run outputs (``/kaggle/working`` on Kaggle)."""
+    return Path(os.environ.get("HW4_OUT_DIR", REPO_ROOT / "outputs"))
+
+
+@dataclass(frozen=True)
+class RunSizes:
+    """Row limits and loop sizes; ``None`` means no limit."""
+
+    val_rows: int | None
+    train_rows: int | None
+    test_rows: int | None
+    synth_per_skill: int
+    sc_k: int
+    teacher_samples: int
+    sft_epochs: int
+    sft_max_steps: int | None
+    smoke_prompts: int
+
+
+FULL = RunSizes(
+    val_rows=None, train_rows=None, test_rows=None, synth_per_skill=200, sc_k=5,
+    teacher_samples=4, sft_epochs=2, sft_max_steps=None, smoke_prompts=10,
+)
+SMOKE = RunSizes(
+    val_rows=20, train_rows=30, test_rows=20, synth_per_skill=2, sc_k=2,
+    teacher_samples=2, sft_epochs=1, sft_max_steps=4, smoke_prompts=10,
+)
+
+
+def run_sizes() -> RunSizes:
+    return SMOKE if is_smoke() else FULL
