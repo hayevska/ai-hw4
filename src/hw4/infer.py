@@ -5,7 +5,7 @@ One model load serves all requested strategies.  Each strategy writes
 output, prompt) and, on val, metrics into ``<out>/results``.  Existing
 prediction files are reused, so reruns resume where they stopped.
 
-Example: python -m hw4.infer --model mamay --backend vllm:float32:2 --split val --strategies cot,pot
+Example: python -m hw4.infer --model mamay --backend hf:float16 --split val --strategies cot,pot
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ def answers_from_outputs(outputs: list[str], program: bool) -> list[str | None]:
 def run_strategy(backend: Backend, rows: pd.DataFrame, strategy: Strategy, pool: prompts.FewShotPool, k: int) -> pd.DataFrame:
     records = rows.to_dict("records")
     messages = [strategy.messages(r, pool) for r in records]
-    token_ids = [encode_chat(backend.tokenizer, m) for m in messages]
+    token_ids = [encode_chat(backend, m) for m in messages]
     params = GenParams(
         max_new_tokens=strategy.max_new_tokens,
         temperature=SC_TEMPERATURE if strategy.sampled else 0.0,
@@ -127,8 +127,13 @@ def load_split(split: str, limit: int | None) -> tuple[pd.DataFrame, prompts.Few
     return (rows.head(limit) if limit else rows), prompts.FewShotPool(train_rest)
 
 
-def pred_path(root: Path, tag: str, strategy: str, split: str) -> Path:
-    return root / "preds" / f"{tag}__{strategy}__{split}.csv"
+def pred_path(root: Path, tag: str, strategy: str, split: str, shard: tuple[int, int] = (0, 1)) -> Path:
+    suffix = f".part{shard[0]}of{shard[1]}" if shard[1] > 1 else ""
+    return root / "preds" / f"{tag}__{strategy}__{split}{suffix}.csv"
+
+
+def _read_optional(path: Path) -> pd.DataFrame | None:
+    return pd.read_csv(path, dtype=str, keep_default_na=False) if path.exists() else None
 
 
 def _save(frame: pd.DataFrame, path: Path, split: str, rows: pd.DataFrame, name: str, root: Path) -> None:
@@ -140,36 +145,73 @@ def _save(frame: pd.DataFrame, path: Path, split: str, rows: pd.DataFrame, name:
         log.info("%s: val accuracy %.4f (%d/%d)", name, result.accuracy, result.correct, result.n)
 
 
-def run(model: str, tag: str, spec: BackendSpec, split: str, names: list[str], k: int, limit: int | None, root: Path) -> None:
-    rows, pool = load_split(split, limit)
-    generated = [n for n in names if n in STRATEGIES and not pred_path(root, tag, n, split).exists()]
-    if generated:
-        backend = load_backend(MODELS.get(model, model), spec)
-        for name in generated:
-            log.info("running %s on %s (%d rows)", name, split, len(rows))
-            frame = run_strategy(backend, rows, STRATEGIES[name], pool, k)
-            _save(frame, pred_path(root, tag, name, split), split, rows, f"{tag}__{name}", root)
-    for name in (n for n in names if n in DERIVED):
+@dataclass(frozen=True)
+class RunConfig:
+    model: str
+    tag: str
+    spec: BackendSpec
+    split: str
+    names: tuple[str, ...]
+    k: int
+    limit: int | None
+    root: Path
+    shard: tuple[int, int] = (0, 1)
+    adapter: str | None = None
+
+
+def generate(cfg: RunConfig) -> None:
+    """Generate predictions for this shard for every pending (non-derived) strategy."""
+    rows, pool = load_split(cfg.split, cfg.limit)
+    rows = rows.iloc[cfg.shard[0] :: cfg.shard[1]].reset_index(drop=True)
+    pending = [n for n in cfg.names if n in STRATEGIES and not _done(cfg, n)]
+    if not pending:
+        return
+    backend = load_backend(MODELS.get(cfg.model, cfg.model), cfg.spec, cfg.adapter)
+    for name in pending:
+        log.info("running %s/%s on %s shard %s (%d rows)", cfg.tag, name, cfg.split, cfg.shard, len(rows))
+        frame = run_strategy(backend, rows, STRATEGIES[name], pool, cfg.k)
+        path = pred_path(cfg.root, cfg.tag, name, cfg.split, cfg.shard)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_csv(path, index=False)
+
+
+def _done(cfg: RunConfig, name: str) -> bool:
+    return pred_path(cfg.root, cfg.tag, name, cfg.split).exists() or pred_path(
+        cfg.root, cfg.tag, name, cfg.split, cfg.shard
+    ).exists()
+
+
+def finalize(root: Path, tag: str, names: list[str], split: str, limit: int | None, n_shards: int = 1) -> list[str]:
+    """Merge shard files, build derived strategies, evaluate on val; return finished strategies."""
+    rows, _ = load_split(split, limit)
+    finished = []
+    for name in names:
         path = pred_path(root, tag, name, split)
-        sources = {s: _read_optional(pred_path(root, tag, s, split)) for s in DERIVED[name]}
-        if path.exists() or sources["cot"] is None or sources["pot"] is None:
-            continue
-        _save(combine_cot_pot(sources), path, split, rows, f"{tag}__{name}", root)
-
-
-def _read_optional(path: Path) -> pd.DataFrame | None:
-    return pd.read_csv(path, dtype=str, keep_default_na=False) if path.exists() else None
+        if name in DERIVED:
+            sources = {s: _read_optional(pred_path(root, tag, s, split)) for s in DERIVED[name]}
+            if not path.exists() and sources["cot"] is not None and sources["pot"] is not None:
+                _save(combine_cot_pot(sources), path, split, rows, f"{tag}__{name}", root)
+        elif not path.exists():
+            parts = [_read_optional(pred_path(root, tag, name, split, (i, n_shards))) for i in range(n_shards)]
+            if all(p is not None for p in parts):
+                merged = pd.concat(parts).sort_values("id").reset_index(drop=True)
+                _save(merged, path, split, rows, f"{tag}__{name}", root)
+        if path.exists():
+            finished.append(name)
+    return finished
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run strategies for one model.")
-    parser.add_argument("--model", required=True, help="alias (gemma, mamay) or a local model path")
+    parser = argparse.ArgumentParser(description="Run strategies for one model on one shard of a split.")
+    parser.add_argument("--model", required=True, help="alias (gemma, mamay) or a model path / hub id")
     parser.add_argument("--tag", help="name used in output files (default: model)")
-    parser.add_argument("--backend", required=True, help="kind:dtype:gpus, e.g. vllm:float32:2")
+    parser.add_argument("--backend", required=True, help="kind:dtype, e.g. hf:float16 or vllm:float16")
+    parser.add_argument("--adapter", default=None, help="LoRA adapter dir (hf backend only)")
     parser.add_argument("--split", choices=["val", "test"], required=True)
     parser.add_argument("--strategies", required=True, help="comma separated")
     parser.add_argument("--k", type=int, default=run_sizes().sc_k)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--shard", default="0/1", help="i/n: process rows i, i+n, ...")
     parser.add_argument("--out-dir", type=Path, default=out_dir())
     args = parser.parse_args()
     setup_logging()
@@ -177,7 +219,14 @@ def main() -> None:
     unknown = set(names) - set(STRATEGIES) - set(DERIVED)
     if unknown:
         parser.error(f"unknown strategies: {sorted(unknown)}")
-    run(args.model, args.tag or args.model, BackendSpec.parse(args.backend), args.split, names, args.k, args.limit, args.out_dir)
+    index, total = (int(x) for x in args.shard.split("/"))
+    cfg = RunConfig(
+        model=args.model, tag=args.tag or args.model, spec=BackendSpec.parse(args.backend), split=args.split,
+        names=tuple(names), k=args.k, limit=args.limit, root=args.out_dir, shard=(index, total), adapter=args.adapter,
+    )
+    generate(cfg)
+    if total == 1:
+        finalize(cfg.root, cfg.tag, names, cfg.split, cfg.limit)
 
 
 if __name__ == "__main__":

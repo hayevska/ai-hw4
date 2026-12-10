@@ -4,7 +4,7 @@ Runs greedy CoT on the first N val rows and writes a JSON verdict.  Gemma 3
 can overflow in fp16 and then emits empty or garbled text; such a backend
 fails the check and the pipeline tries the next candidate.
 
-Example: python -m hw4.smoke --model gemma --backend hf:float16:1 --out smoke.json
+Example: python -m hw4.smoke --model gemma --backend hf:float16 --out smoke.json
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def check(model: str, spec: BackendSpec, n: int) -> dict:
     rows, _ = load_split("val", n)
     backend = load_backend(MODELS.get(model, model), spec)
     load_s = time.monotonic() - start
-    prompts = [encode_chat(backend.tokenizer, cot_messages(r)) for r in rows.to_dict("records")]
+    prompts = [encode_chat(backend, cot_messages(r)) for r in rows.to_dict("records")]
     outputs = [texts[0] for texts in backend.generate(prompts, GenParams(max_new_tokens=256))]
     sane = sum(looks_sane(t) for t in outputs)
     correct = sum(canonicalize(t) == gold for t, gold in zip(outputs, rows["answer"]))
