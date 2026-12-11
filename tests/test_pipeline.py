@@ -135,3 +135,27 @@ def test_s6_writes_valid_zero_files_as_last_resort(tmp_path, monkeypatch):
     for name in ("submission_single.csv", "submission_sc.csv"):
         frame = pd.read_csv(tmp_path / name, dtype=str)
         assert len(frame) == SMOKE.test_rows and set(frame["answer"]) == {"0"}
+
+
+def test_sc_candidate_matches_the_single_config():
+    accs = {"sft_A__sft": 0.90, "sft_A__sc_sft": 0.92, "sft_B__sc_sft": 0.99, "mamay__pot": 0.8, "mamay__cot_pot": 0.85}
+    name, gain = pipeline.sc_candidate(accs, "sft_A__sft")
+    assert name == "sft_A__sc_sft" and gain == pytest.approx(0.02)
+    assert pipeline.sc_candidate(accs, "mamay__pot")[0] == "mamay__cot_pot"
+    assert pipeline.sc_candidate(accs, None) == (None, 0.0)
+
+
+@pytest.mark.parametrize(("sc_acc", "runs_sc"), [(0.91, False), (0.91 + 1e-12, False), (0.9134, True)])
+def test_s6_runs_test_sc_only_for_a_clear_val_gain(tmp_path, monkeypatch, sc_acc, runs_sc):
+    # 300 val rows: +3 rows = exactly 1 point (skipped), +4 rows = 1.33 points (run)
+    for name, acc in (("sft_A__sft", 0.90), ("sft_A__sc_sft", sc_acc)):
+        _metrics(tmp_path, name, acc)
+    produced = []
+    monkeypatch.setattr(pipeline, "runtime_for", lambda ctx, tag: {"model": "mamay", "spec": "hf:float16res"})
+    monkeypatch.setattr(pipeline, "_produce", lambda ctx, name, filename, info: produced.append(name) or
+                        (tmp_path / filename).write_text("id,answer\na,1\n") or True)
+    info = pipeline.s6_final(_ctx(tmp_path))
+    assert info["single"] == "sft_A__sft"
+    assert produced == (["sft_A__sft", "sft_A__sc_sft"] if runs_sc else ["sft_A__sft"])
+    assert info["sc"] == ("sft_A__sc_sft" if runs_sc else "copy of submission_single.csv")
+    assert (tmp_path / "submission_sc.csv").exists()

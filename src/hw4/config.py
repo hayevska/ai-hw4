@@ -22,6 +22,7 @@ HF_PRECISIONS = ("float16res", "bfloat16")
 MAX_MODEL_LEN = 2048
 SC_TEMPERATURE = 0.7
 SC_TOP_P = 1.0
+SC_MIN_GAIN = 0.01  # test self-consistency only if it beats greedy on val by more than this
 
 
 def setup_logging() -> None:

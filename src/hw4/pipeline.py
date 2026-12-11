@@ -7,12 +7,13 @@ time caps are enforced with timeouts.  Two GPUs = two parallel lanes.
 Stages, in run order (each writes ``<out>/<stage>/stage_manifest.json``; a stage
 marked done is skipped on rerun unless it is selected explicitly):
   s0_smoke      precision per model (hf:float16res > hf:bfloat16); vLLM venv + check for the teacher
-  s1_fallback   val CoT for both models, test CoT with the better one -> submission_fallback.csv
+  s1_fallback   val cot, direct, pot for both models (course minimum), test run of the best -> submission_fallback.csv
   s3_teacher    Qwen3-4B teacher data (real + synthetic), rejection sampling
   s4_sft        LoRA runs A (real) and B (real + synthetic) on the better base model
   s5_eval_sft   A and B on val (greedy + self-consistency)
-  s6_final      best single-pass and best self-consistency config on test (always writes both files)
-  s2_prompting  extra prompting strategies on val; self-consistency only for the best config
+  s6_final      best single-pass config on test; self-consistency on test only if it beats greedy on val
+                by more than SC_MIN_GAIN (always writes both files)
+  s2_prompting  extra prompting strategies (fewshot, plan) on val; self-consistency only for the best config
   s6b_refresh   s6 again, in case s2 found a better config (reuses existing test predictions)
   s7_upload     best adapter to the HF Hub (optional)
 Selection always uses val accuracy, never test.
@@ -42,7 +43,7 @@ from typing import Any
 import pandas as pd
 
 from hw4.config import (
-    DEFAULT_MODEL, HF_PRECISIONS, MODELS, SC_TEMPERATURE, TEACHER_MODEL, RunSizes, is_smoke, out_dir, run_sizes,
+    DEFAULT_MODEL, HF_PRECISIONS, MODELS, SC_MIN_GAIN, SC_TEMPERATURE, TEACHER_MODEL, RunSizes, is_smoke, out_dir, run_sizes,
 )
 from hw4.data import REPO_ROOT, VAL_SIZE, load_sample_submission, load_test
 from hw4.infer import DERIVED, SINGLE_PASS, finalize, pred_path
@@ -51,7 +52,9 @@ from hw4.make_submission import FALLBACK_ANSWER, build_submission, check_submiss
 log = logging.getLogger("pipeline")
 TIMEOUT_RC = -999
 NAN_RC = 3
-EXTRA_PROMPT_STRATEGIES = ["cot", "direct", "fewshot", "plan", "pot"]
+S1_STRATEGIES = ["cot", "direct", "pot"]  # course minimum: 3 prompting strategies on both models
+EXTRA_PROMPT_STRATEGIES = ["fewshot", "plan"]
+SC_VARIANTS = {"sft": ("sc_sft",), "cot": ("sc_cot", "cot_pot"), "pot": ("sc_pot", "cot_pot")}
 SFT_STRATEGIES = ["sft", "sc_sft"]
 SMOKE_CHECK_CAP_MIN = (15, 8)
 TORCHAO_MIN_VERSION = (0, 16)
@@ -427,19 +430,22 @@ def _val_lanes(ctx: Ctx, models: list[str], strategies: list[str], label: str) -
 
 
 def s1_fallback(ctx: Ctx) -> dict:
-    """Fallback submission; if val selection fails, the default model is used without selection."""
+    """Three prompting strategies on val for both models; the best one on test -> fallback submission.
+
+    If val selection fails, the default model's CoT is used without selection.
+    """
     models = usable_models(ctx) or [DEFAULT_MODEL]
-    codes = _val_lanes(ctx, models, ["cot"], "s1_val")
+    codes = _val_lanes(ctx, models, S1_STRATEGIES, "s1_val")
     accs = val_accuracies(ctx)
-    best = pick_best(accs, lambda n: strategy_of(n) == "cot" and tag_of(n) in models)
-    tag = tag_of(best) if best else default_model(models)
+    best = pick_best(accs, lambda n: strategy_of(n) in S1_STRATEGIES and tag_of(n) in models)
+    tag, strategy = (tag_of(best), strategy_of(best)) if best else (default_model(models), "cot")
     if best is None:
-        note(f"s1: no val CoT result, using default model {tag}")
-    if "cot" not in run_on_test(ctx, runtime_for(ctx, tag), tag, ["cot"]):
-        raise RuntimeError(f"test CoT for {tag} did not finish")
-    write_submission(ctx, tag, "cot", "submission_fallback.csv")
-    return {"model": tag, "selected_by_val": best is not None, "val_cot": accs.get(best or ""), "rc": codes,
-            "file": "submission_fallback.csv"}
+        note(f"s1: no val result, using default {tag}__cot")
+    if strategy not in run_on_test(ctx, runtime_for(ctx, tag), tag, [strategy]):
+        raise RuntimeError(f"test {strategy} for {tag} did not finish")
+    write_submission(ctx, tag, strategy, "submission_fallback.csv")
+    return {"config": f"{tag}__{strategy}", "selected_by_val": best is not None, "val_acc": accs.get(best or ""),
+            "rc": codes, "file": "submission_fallback.csv"}
 
 
 def s2_prompting(ctx: Ctx) -> dict:
@@ -609,7 +615,8 @@ def s6_final(ctx: Ctx) -> dict:
 
     single: best single-pass val config -> best val config of any kind -> default model CoT
             -> copy of submission_fallback.csv -> all-zero file (reported as failure)
-    sc:     best self-consistency val config -> copy of submission_single.csv
+    sc:     self-consistency variant of the single config, only if it beats it on val by more than
+            SC_MIN_GAIN (saves the long test run otherwise) -> copy of submission_single.csv
     """
     accs = val_accuracies(ctx)
 
@@ -622,10 +629,14 @@ def s6_final(ctx: Ctx) -> dict:
         if _produce(ctx, name, "submission_single.csv", info):
             info.update(single=name, single_val_acc=accs.get(name))
             break
-    for name in ranked(accs, lambda n: strategy_of(n) not in SINGLE_PASS and runnable(n))[:2]:
-        if _produce(ctx, name, "submission_sc.csv", info):
-            info.update(sc=name, sc_val_acc=accs.get(name))
-            break
+    sc_name, gain = sc_candidate(accs, info.get("single"))
+    info.update(sc_candidate=sc_name, sc_val_gain=gain)
+    if sc_name is None:
+        info["sc_decision"] = "skipped: no self-consistency result on val for the single config"
+    elif round(gain, 6) <= SC_MIN_GAIN:
+        info["sc_decision"] = f"skipped: val gain {gain:+.4f} <= {SC_MIN_GAIN}"
+    elif _produce(ctx, sc_name, "submission_sc.csv", info):
+        info.update(sc=sc_name, sc_val_acc=accs[sc_name], sc_decision=f"run: val gain {gain:+.4f}")
     for key, source, target in (("single", "submission_fallback.csv", "submission_single.csv"),
                                 ("sc", "submission_single.csv", "submission_sc.csv")):
         if key not in info and ctx.path(source).exists():
@@ -637,6 +648,15 @@ def s6_final(ctx: Ctx) -> dict:
         info.update(single="all-zero file", sc="all-zero file")
         raise StageError("no predictions available, all-zero files written", info)
     return info
+
+
+def sc_candidate(accs: dict[str, float], single: str | None) -> tuple[str | None, float]:
+    """Best self-consistency variant of the single config on val and its gain over the single config."""
+    if single not in accs:
+        return None, 0.0
+    tag, variants = tag_of(single), SC_VARIANTS.get(strategy_of(single), ())
+    best = pick_best(accs, lambda n: tag_of(n) == tag and strategy_of(n) in variants)
+    return (best, accs[best] - accs[single]) if best else (None, 0.0)
 
 
 def single_candidates(accs: dict[str, float], runnable: Callable[[str], bool], default: str) -> list[str]:
@@ -666,7 +686,7 @@ def s7_upload(ctx: Ctx) -> dict:
 # Estimates and caps in minutes as (full, smoke); reserve = time kept for later stages.
 STAGES = [
     StageSpec("s0_smoke", s0_smoke, (12, 6), (40, 15), (90, 6)),
-    StageSpec("s1_fallback", s1_fallback, (20, 4), (60, 10), (90, 6)),
+    StageSpec("s1_fallback", s1_fallback, (30, 5), (75, 12), (90, 6)),
     StageSpec("s3_teacher", s3_teacher, (30, 4), (90, 10), (90, 6)),
     StageSpec("s4_sft", s4_sft, (30, 5), (150, 12), (90, 6)),
     StageSpec("s5_eval_sft", s5_eval_sft, (15, 4), (45, 10), (90, 6)),

@@ -43,12 +43,12 @@ an earlier smoke run (it provides the teacher data) and `STAGES="s0,s4,s5"` (~10
 | id | stage | content | outputs in /kaggle/working |
 |----|-------|---------|----------------------------|
 | s0 | s0_smoke | precision per model: hf:float16res > hf:bfloat16; vLLM venv + check for the teacher | `s0_smoke/backends.json`, `s0_smoke/*.json` |
-| s1 | s1_fallback | val CoT for both models, test CoT with the better one (default model if no val result) | `submission_fallback.csv` |
+| s1 | s1_fallback | cot, direct, pot on val for both models (course minimum, per-skill accuracy); the best one on test (default: mamay cot) | `submission_fallback.csv` |
 | s3 | s3_teacher | Qwen3-4B (no thinking) solutions, rejection sampling | `s3_teacher/teacher_{real,synth}.jsonl`, `*_passrate.csv`, `synth.csv` |
 | s4 | s4_sft | LoRA A (real) and B (real + synthetic) on the better base model | `adapters/sft_{A,B}/{epoch*,final}/`, `train_meta.json` |
 | s5 | s5_eval_sft | A and B on val, greedy and self-consistency (k=5) | `results/sft_*_metrics.json` |
-| s6 | s6_final | best single-pass and best self-consistency config (by val) on test; always writes both files | `submission_single.csv`, `submission_sc.csv` |
-| s2 | s2_prompting | direct, fewshot, plan, pot for both models; self-consistency (k=3) + cot_pot only for the best config | `results/<model>__<strategy>_*` |
+| s6 | s6_final | best single-pass config (by val) on test; its self-consistency variant on test only if it beats it on val by more than `SC_MIN_GAIN` (1 point), else a copy; always writes both files | `submission_single.csv`, `submission_sc.csv` |
+| s2 | s2_prompting | fewshot, plan for both models; self-consistency (k=3) + cot_pot only for the best of cot/pot; skipped if time is short | `results/<model>__<strategy>_*` |
 | s6b | s6b_refresh | s6 again in case s2 found a better config | same files as s6 |
 | s7 | s7_upload | best adapter to the HF Hub (private repo) | `results/model_card.md` |
 
