@@ -19,6 +19,7 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from fractions import Fraction
 
 from hw4.answer import canonicalize
 
@@ -27,6 +28,10 @@ MAX_OUTPUT_CHARS = 10_000
 ALLOWED_MODULES = frozenset({"fractions", "decimal", "math"})
 _FORBIDDEN_ATTR_PREFIXES = ("_", "gi_", "cr_", "ag_", "f_", "tb_", "co_")
 _ALLOWED_DUNDER_NAMES = frozenset({"__name__"})
+_LITERAL_CALLS = frozenset({"print", "Fraction", "Decimal", "int", "float", "str"})
+_LITERAL_NODES = (ast.Module, ast.Expr, ast.Call, ast.Name, ast.Constant, ast.Load, ast.Import,
+                  ast.ImportFrom, ast.alias, ast.UnaryOp, ast.USub)
+_NUMBER_TEXT_RE = re.compile(r"\d+(?:[.,]\d+)?")
 _CODE_BLOCK_RE = re.compile(r"```(?:python|py)?[ \t]*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
 # Runs inside the child process; the user program arrives on stdin.
@@ -144,6 +149,39 @@ def execute(code: str | None, timeout: float = TIMEOUT_S) -> Execution:
         return Execution("crashed")
     lines = [line for line in proc.stdout[:MAX_OUTPUT_CHARS].splitlines() if line.strip()]
     return Execution("ok", canonicalize(lines[-1]) if lines else None)
+
+
+def prints_constant(code: str | None) -> bool:
+    """True if the program only prints literals (no arithmetic, no variables)."""
+    if not code:
+        return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, _LITERAL_NODES):
+            return False
+        if isinstance(node, ast.Name) and node.id not in _LITERAL_CALLS:
+            return False
+    return True
+
+
+def numbers_in(text: str) -> set[Fraction]:
+    """Every number written in ``text`` (comma or dot decimals), as exact values."""
+    return {Fraction(m.replace(",", ".")) for m in _NUMBER_TEXT_RE.findall(text or "")}
+
+
+def leaks_answer(code: str | None, statement: str, answer: str) -> bool:
+    """True if the program writes a number of the answer that the statement lacks.
+
+    Numbers of the answer: the value itself and, for ``a/b``, its numerator.  Used to reject
+    answer-conditioned teacher samples that copy the given answer instead of computing it.
+    """
+    value = Fraction(answer)
+    targets = {value, Fraction(value.numerator)} - {Fraction(0), Fraction(1)}
+    literals = numbers_in(code or "") - numbers_in(statement)
+    return bool(targets & literals)
 
 
 def run_program(code: str, timeout: float = TIMEOUT_S) -> str | None:

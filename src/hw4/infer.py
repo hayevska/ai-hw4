@@ -5,6 +5,9 @@ One model load serves all requested strategies.  Each strategy writes
 output, prompt) and, on val, metrics into ``<out>/results``.  Existing
 prediction files are reused, so reruns resume where they stopped.
 
+``--rows-csv`` runs on the rows of any CSV (id, skill, skill_title, statement[, answer]); the
+split name then only names the output files (e.g. ``synth_eval``) and nothing is evaluated.
+
 Example: python -m hw4.infer --model mamay --backend hf:float16 --split val --strategies cot,pot
 """
 
@@ -126,9 +129,13 @@ def combine_cot_pot(frames: dict[str, pd.DataFrame | None]) -> pd.DataFrame:
     return pd.DataFrame({"id": merged["id"], "prediction": predictions})
 
 
-def load_split(split: str, limit: int | None) -> tuple[pd.DataFrame, prompts.FewShotPool]:
+def load_split(split: str, limit: int | None,
+               rows_csv: Path | None = None) -> tuple[pd.DataFrame, prompts.FewShotPool]:
     train_rest, val = split_train_val(load_train())
-    rows = val if split == "val" else load_test()
+    if rows_csv is not None:
+        rows = pd.read_csv(rows_csv, dtype=str, keep_default_na=False)
+    else:
+        rows = val if split == "val" else load_test()
     rows = rows.sort_values("id").reset_index(drop=True)
     return (rows.head(limit) if limit else rows), prompts.FewShotPool(train_rest)
 
@@ -163,11 +170,12 @@ class RunConfig:
     root: Path
     shard: tuple[int, int] = (0, 1)
     adapter: str | None = None
+    rows_csv: Path | None = None
 
 
 def generate(cfg: RunConfig) -> None:
     """Generate predictions for this shard for every pending (non-derived) strategy."""
-    rows, pool = load_split(cfg.split, cfg.limit)
+    rows, pool = load_split(cfg.split, cfg.limit, cfg.rows_csv)
     rows = rows.iloc[cfg.shard[0] :: cfg.shard[1]].reset_index(drop=True)
     pending = [n for n in cfg.names if n in STRATEGIES and not _done(cfg, n)]
     if not pending:
@@ -200,9 +208,10 @@ def _done(cfg: RunConfig, name: str) -> bool:
     ).exists()
 
 
-def finalize(root: Path, tag: str, names: list[str], split: str, limit: int | None, n_shards: int = 1) -> list[str]:
+def finalize(root: Path, tag: str, names: list[str], split: str, limit: int | None, n_shards: int = 1,
+             rows_csv: Path | None = None) -> list[str]:
     """Merge shard files, build derived strategies, evaluate on val; return finished strategies."""
-    rows, _ = load_split(split, limit)
+    rows, _ = load_split(split, limit, rows_csv)
     finished = []
     for name in names:
         path = pred_path(root, tag, name, split)
@@ -232,7 +241,8 @@ def main() -> None:
     parser.add_argument("--tag", help="name used in output files (default: model)")
     parser.add_argument("--backend", required=True, help="kind:dtype, e.g. hf:float16 or vllm:float16")
     parser.add_argument("--adapter", default=None, help="LoRA adapter dir (hf backend only)")
-    parser.add_argument("--split", choices=["val", "test"], required=True)
+    parser.add_argument("--split", required=True, help="val, test, or any name together with --rows-csv")
+    parser.add_argument("--rows-csv", type=Path, default=None, help="run on the rows of this CSV")
     parser.add_argument("--strategies", required=True, help="comma separated")
     parser.add_argument("--k", type=int, default=run_sizes().sc_k)
     parser.add_argument("--limit", type=int, default=None)
@@ -244,14 +254,17 @@ def main() -> None:
     unknown = set(names) - set(STRATEGIES) - set(DERIVED)
     if unknown:
         parser.error(f"unknown strategies: {sorted(unknown)}")
+    if (args.split in ("val", "test")) == (args.rows_csv is not None):
+        parser.error("--rows-csv is required for a split other than val/test and not allowed for them")
     index, total = (int(x) for x in args.shard.split("/"))
     cfg = RunConfig(
         model=args.model, tag=args.tag or args.model, spec=BackendSpec.parse(args.backend), split=args.split,
         names=tuple(names), k=args.k, limit=args.limit, root=args.out_dir, shard=(index, total), adapter=args.adapter,
+        rows_csv=args.rows_csv,
     )
     generate(cfg)
     if total == 1:
-        finalize(cfg.root, cfg.tag, names, cfg.split, cfg.limit)
+        finalize(cfg.root, cfg.tag, names, cfg.split, cfg.limit, rows_csv=cfg.rows_csv)
 
 
 if __name__ == "__main__":

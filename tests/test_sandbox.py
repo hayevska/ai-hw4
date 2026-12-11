@@ -73,3 +73,14 @@ def test_extract_program_takes_last_block():
 
 def test_run_many_keeps_order_and_none():
     assert run_many(["print(1)", None, "print(3)"], workers=2) == ["1", None, "3"]
+
+
+def test_leaks_answer():
+    from hw4.sandbox import leaks_answer
+
+    statement = "Обчисли: 138 : 10"
+    assert not leaks_answer("from fractions import Fraction\nprint(Fraction(138, 10))", statement, "69/5")
+    assert leaks_answer("from fractions import Fraction\nprint(Fraction(69, 5))", statement, "69/5")
+    assert leaks_answer("print(120)", "Округли число 118 до десятків.", "120")
+    assert not leaks_answer("n = 118\nprint((n + 5) // 10 * 10)", "Округли число 118 до десятків.", "120")
+    assert not leaks_answer("x = 10\nprint(x * 1)", "Обчисли: 10 × 1", "10")  # the number is in the statement

@@ -82,6 +82,17 @@ def teacher_messages(row: Row) -> Messages:
     return _chat(problem_text(row), system=TEACHER_SYSTEM)
 
 
+def rationalize_messages(row: Row) -> Messages:
+    """Teacher prompt with the known answer (rationalization); the answer must be computed, not copied."""
+    return _chat(
+        f"{problem_text(row)}\n\nПравильна відповідь: {row['answer']}.\n"
+        "Поясни, як отримати цю відповідь з даних задачі, і дай програму, яка її обчислює з чисел задачі. "
+        "У поясненні не згадуй, що відповідь відома заздалегідь, а в програмі не записуй відповідь готовим "
+        f"числом. Програма має надрукувати відповідь саме в такому вигляді: {row['answer']}",
+        system=TEACHER_SYSTEM,
+    )
+
+
 class FewShotPool:
     """Same-skill examples from train-minus-val, chosen deterministically per row id."""
 

@@ -10,11 +10,10 @@ from hw4.analysis import (
     mcnemar_exact_p,
     paired_counts,
     paired_diff_ci,
-    prints_constant,
     same_value,
     wilson,
 )
-from hw4.sandbox import execute
+from hw4.sandbox import execute, prints_constant
 
 
 @pytest.mark.parametrize("answer, kind", [("12", "int"), ("-3", "int"), ("0.25", "decimal"), ("3/4", "fraction"),

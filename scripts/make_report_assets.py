@@ -32,13 +32,12 @@ from hw4.analysis import (
     mcnemar_exact_p,
     paired_counts,
     paired_diff_ci,
-    prints_constant,
-    wilson,
+        wilson,
 )
 from hw4.data import load_sample_submission, load_test, load_train, split_train_val
 from hw4.evaluate import score
 from hw4.make_submission import FALLBACK_ANSWER, check_submission
-from hw4.sandbox import extract_program
+from hw4.sandbox import extract_program, prints_constant
 
 PROMPT_STRATEGIES = ["direct", "cot", "plan", "fewshot", "pot", "sc_cot", "cot_pot"]
 PROMPT_MODELS = {"gemma": "Gemma-3-4B-IT", "mamay": "MamayLM-4B"}

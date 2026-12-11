@@ -1,11 +1,9 @@
 import json
 
 import pandas as pd
-import pytest
 
 from hw4 import infer
 from hw4.backends import BackendSpec, GenParams, GenStats
-from hw4.data import resolve_data_dir
 from hw4.infer import RunConfig, combine_cot_pot, finalize, generate, majority_vote, pred_path
 
 
@@ -27,14 +25,6 @@ class StubBackend:
     def generate(self, prompts, params: GenParams):
         text = "Міркування.\n```python\nprint(1)\n```" if params.max_new_tokens == infer.PROGRAM_TOKENS else "Відповідь: 1"
         return [[text] * params.n for _ in prompts]
-
-
-@pytest.fixture
-def data_available():
-    try:
-        resolve_data_dir()
-    except FileNotFoundError:
-        pytest.skip("train.csv not available")
 
 
 def test_majority_vote():
@@ -75,3 +65,17 @@ def test_unsharded_run_writes_metrics(tmp_path, monkeypatch, data_available):
     assert (tmp_path / "results" / "stub__cot_metrics.json").exists()
     stats = json.loads((tmp_path / "results" / "gen_stats.jsonl").read_text().splitlines()[0])
     assert stats["strategy"] == "cot" and stats["rows"] == 10
+
+
+def test_rows_csv_split_runs_without_evaluation(tmp_path, monkeypatch, data_available):
+    monkeypatch.setattr(infer, "load_backend", lambda *args, **kwargs: StubBackend())
+    rows = tmp_path / "holdout.csv"
+    pd.DataFrame({"id": ["h1", "h2"], "skill": ["N-ROUND"] * 2, "skill_title": ["T"] * 2,
+                  "statement": ["Округли число 15 до десятків.", "Округли число 14 до десятків."],
+                  "answer": ["20", "10"]}).to_csv(rows, index=False)
+    cfg = RunConfig(model="stub", tag="stub", spec=BackendSpec("hf", "float16"), split="synth_eval",
+                    names=("direct",), k=1, limit=None, root=tmp_path, rows_csv=rows)
+    generate(cfg)
+    assert finalize(tmp_path, "stub", ["direct"], "synth_eval", None, rows_csv=rows) == ["direct"]
+    assert len(pd.read_csv(pred_path(tmp_path, "stub", "direct", "synth_eval"))) == 2
+    assert not list((tmp_path / "results").glob("*_metrics.json"))

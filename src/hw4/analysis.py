@@ -5,7 +5,6 @@ Used by ``scripts/make_report_assets.py``; no file I/O here.
 
 from __future__ import annotations
 
-import ast
 import math
 import re
 from dataclasses import dataclass
@@ -17,9 +16,6 @@ from hw4.sandbox import execute, extract_program
 
 Z95 = 1.959964
 _OPEN_FENCE_RE = re.compile(r"```(?:python|py)?[ \t]*\n", re.IGNORECASE)
-_LITERAL_CALLS = frozenset({"print", "Fraction", "Decimal", "int", "float", "str"})
-_LITERAL_NODES = (ast.Module, ast.Expr, ast.Call, ast.Name, ast.Constant, ast.Load, ast.Import,
-                  ast.ImportFrom, ast.alias, ast.UnaryOp, ast.USub)
 
 
 def answer_kind(answer: str) -> str:
@@ -113,22 +109,6 @@ def is_truncated(output: str) -> bool:
     text = str(output or "")
     opened = _OPEN_FENCE_RE.search(text)
     return bool(opened) and "```" not in text[opened.end():]
-
-
-def prints_constant(code: str | None) -> bool:
-    """True if the program only prints literals (no arithmetic, no variables)."""
-    if not code:
-        return False
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return False
-    for node in ast.walk(tree):
-        if not isinstance(node, _LITERAL_NODES):
-            return False
-        if isinstance(node, ast.Name) and node.id not in _LITERAL_CALLS:
-            return False
-    return True
 
 
 def error_type(prediction: str, gold: str, output: str) -> tuple[str, str]:
