@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from hw4 import infer
-from hw4.backends import BackendSpec, GenParams
+from hw4.backends import BackendSpec, GenParams, GenStats
 from hw4.data import resolve_data_dir
 from hw4.infer import RunConfig, combine_cot_pot, finalize, generate, majority_vote, pred_path
 
@@ -22,9 +22,10 @@ class StubBackend:
 
     tokenizer = StubTokenizer()
     template_kwargs: dict = {}
+    last_stats = GenStats(seconds=1.0, new_tokens=10)
 
     def generate(self, prompts, params: GenParams):
-        text = "Міркування.\n```python\nprint(1)\n```" if params.max_new_tokens == 512 else "Відповідь: 1"
+        text = "Міркування.\n```python\nprint(1)\n```" if params.max_new_tokens == infer.PROGRAM_TOKENS else "Відповідь: 1"
         return [[text] * params.n for _ in prompts]
 
 
@@ -62,3 +63,15 @@ def test_sharded_generation_merges_and_evaluates(tmp_path, monkeypatch, data_ava
     assert len(merged) == 10 and set(merged["prediction"]) == {"1"}
     metrics = json.loads((tmp_path / "results" / "stub__cot_pot_metrics.json").read_text())
     assert metrics["n"] == 10
+
+
+def test_unsharded_run_writes_metrics(tmp_path, monkeypatch, data_available):
+    """Regression: an unsharded val run must leave <tag>__<strategy>_metrics.json (S1 reads it)."""
+    monkeypatch.setattr(infer, "load_backend", lambda *args, **kwargs: StubBackend())
+    cfg = RunConfig(model="stub", tag="stub", spec=BackendSpec("hf", "float16res"), split="val",
+                    names=("cot",), k=1, limit=10, root=tmp_path)
+    generate(cfg)
+    assert finalize(tmp_path, "stub", ["cot"], "val", limit=10) == ["cot"]
+    assert (tmp_path / "results" / "stub__cot_metrics.json").exists()
+    stats = json.loads((tmp_path / "results" / "gen_stats.jsonl").read_text().splitlines()[0])
+    assert stats["strategy"] == "cot" and stats["rows"] == 10

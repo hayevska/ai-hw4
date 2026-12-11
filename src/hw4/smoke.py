@@ -53,6 +53,7 @@ def check(model: str, spec: BackendSpec, n: int) -> dict:
         "correct": correct,
         "load_seconds": round(load_s),
         "gen_seconds": round(time.monotonic() - start - load_s),
+        "gen_stats": backend.last_stats.as_dict(),
         "examples": [t[:200] for t in outputs[:3]],
     }
 

@@ -21,3 +21,4 @@ build/
 
 # notebooks
 .ipynb_checkpoints/
+kaggle_out/

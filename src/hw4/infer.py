@@ -23,13 +23,17 @@ import pandas as pd
 from hw4 import prompts
 from hw4.answer import canonicalize
 from hw4.backends import Backend, BackendSpec, GenParams, encode_chat, load_backend
-from hw4.config import MAX_NEW_TOKENS, MODELS, SC_TEMPERATURE, SC_TOP_P, out_dir, run_sizes, setup_logging
+from hw4.config import MODELS, SC_TEMPERATURE, SC_TOP_P, out_dir, run_sizes, setup_logging
 from hw4.data import load_test, load_train, split_train_val
 from hw4.evaluate import evaluate, save_results, score
 from hw4.sandbox import extract_program, run_many
 
 log = logging.getLogger(__name__)
 SAMPLE_SEP = "\n<<<SAMPLE>>>\n"
+# Output caps: a batch runs until its longest sequence stops, so a few runaway
+# generations cost the whole batch; the caps are logged as "capped" in gen_stats.
+TEXT_TOKENS = 384
+PROGRAM_TOKENS = 320
 
 
 @dataclass(frozen=True)
@@ -38,7 +42,7 @@ class Strategy:
     messages: Callable[[pd.Series, prompts.FewShotPool], prompts.Messages]
     program: bool = False
     sampled: bool = False
-    max_new_tokens: int = MAX_NEW_TOKENS
+    max_new_tokens: int = TEXT_TOKENS
 
 
 STRATEGIES = {
@@ -48,11 +52,13 @@ STRATEGIES = {
         Strategy("cot", lambda r, p: prompts.cot_messages(r)),
         Strategy("fewshot", lambda r, p: prompts.fewshot_messages(r, p.pick(r))),
         Strategy("plan", lambda r, p: prompts.plan_messages(r)),
-        Strategy("pot", lambda r, p: prompts.pot_messages(r), program=True),
+        Strategy("pot", lambda r, p: prompts.pot_messages(r), program=True, max_new_tokens=PROGRAM_TOKENS),
         Strategy("sc_cot", lambda r, p: prompts.cot_messages(r), sampled=True),
-        Strategy("sc_pot", lambda r, p: prompts.pot_messages(r), program=True, sampled=True),
-        Strategy("sft", lambda r, p: prompts.sft_messages(r), program=True),
-        Strategy("sc_sft", lambda r, p: prompts.sft_messages(r), program=True, sampled=True),
+        Strategy("sc_pot", lambda r, p: prompts.pot_messages(r), program=True, sampled=True,
+                 max_new_tokens=PROGRAM_TOKENS),
+        Strategy("sft", lambda r, p: prompts.sft_messages(r), program=True, max_new_tokens=PROGRAM_TOKENS),
+        Strategy("sc_sft", lambda r, p: prompts.sft_messages(r), program=True, sampled=True,
+                 max_new_tokens=PROGRAM_TOKENS),
     ]
 }
 DERIVED = {"cot_pot": ("cot", "pot", "sc_cot", "sc_pot")}
@@ -173,6 +179,19 @@ def generate(cfg: RunConfig) -> None:
         path = pred_path(cfg.root, cfg.tag, name, cfg.split, cfg.shard)
         path.parent.mkdir(parents=True, exist_ok=True)
         frame.to_csv(path, index=False)
+        record_stats(cfg, name, len(rows), backend.last_stats.as_dict())
+
+
+def record_stats(cfg: RunConfig, strategy: str, rows: int, stats: dict) -> None:
+    """Append one throughput record to results/gen_stats.jsonl (used for time estimates)."""
+    record = {"tag": cfg.tag, "strategy": strategy, "split": cfg.split, "shard": f"{cfg.shard[0]}/{cfg.shard[1]}",
+              "backend": str(cfg.spec), "k": cfg.k, "rows": rows, "max_new_tokens": STRATEGIES[strategy].max_new_tokens,
+              **stats}
+    path = cfg.root / "results" / "gen_stats.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+    log.info("%s/%s: %s", cfg.tag, strategy, record)
 
 
 def _done(cfg: RunConfig, name: str) -> bool:
@@ -191,14 +210,20 @@ def finalize(root: Path, tag: str, names: list[str], split: str, limit: int | No
             sources = {s: _read_optional(pred_path(root, tag, s, split)) for s in DERIVED[name]}
             if not path.exists() and sources["cot"] is not None and sources["pot"] is not None:
                 _save(combine_cot_pot(sources), path, split, rows, f"{tag}__{name}", root)
-        elif not path.exists():
+        elif not path.exists() and n_shards > 1:
             parts = [_read_optional(pred_path(root, tag, name, split, (i, n_shards))) for i in range(n_shards)]
             if all(p is not None for p in parts):
                 merged = pd.concat(parts).sort_values("id").reset_index(drop=True)
                 _save(merged, path, split, rows, f"{tag}__{name}", root)
+        if path.exists() and split == "val" and not metrics_path(root, tag, name).exists():
+            _save(_read_optional(path), path, split, rows, f"{tag}__{name}", root)
         if path.exists():
             finished.append(name)
     return finished
+
+
+def metrics_path(root: Path, tag: str, strategy: str) -> Path:
+    return root / "results" / f"{tag}__{strategy}_metrics.json"
 
 
 def main() -> None:

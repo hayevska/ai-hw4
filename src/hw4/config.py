@@ -15,8 +15,10 @@ MODELS = {
     "mamay": "INSAIT-Institute/MamayLM-Gemma-3-4B-IT-v1.0",
 }
 TEACHER_MODEL = "Qwen/Qwen3-4B"
+DEFAULT_MODEL = "mamay"  # used when no val result exists to choose from
+# HF precisions tried in S0, in order (plain float16 gives empty output for Gemma 3 on T4).
+HF_PRECISIONS = ("float16res", "bfloat16")
 
-MAX_NEW_TOKENS = 512
 MAX_MODEL_LEN = 2048
 SC_TEMPERATURE = 0.7
 SC_TOP_P = 1.0
@@ -46,7 +48,8 @@ class RunSizes:
     train_rows: int | None
     test_rows: int | None
     synth_per_skill: int
-    sc_k: int
+    sc_k: int  # self-consistency samples for SFT models
+    prompt_sc_k: int  # self-consistency samples for prompting strategies (S2, best config only)
     teacher_samples: int
     sft_epochs: int
     sft_max_steps: int | None
@@ -54,11 +57,11 @@ class RunSizes:
 
 
 FULL = RunSizes(
-    val_rows=None, train_rows=None, test_rows=None, synth_per_skill=200, sc_k=5,
+    val_rows=None, train_rows=None, test_rows=None, synth_per_skill=200, sc_k=5, prompt_sc_k=3,
     teacher_samples=4, sft_epochs=2, sft_max_steps=None, smoke_prompts=10,
 )
 SMOKE = RunSizes(
-    val_rows=20, train_rows=30, test_rows=20, synth_per_skill=2, sc_k=2,
+    val_rows=20, train_rows=30, test_rows=20, synth_per_skill=2, sc_k=2, prompt_sc_k=2,
     teacher_samples=2, sft_epochs=1, sft_max_steps=4, smoke_prompts=10,
 )
 

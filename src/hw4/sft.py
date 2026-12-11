@@ -1,7 +1,9 @@
 """S4: LoRA SFT with transformers + peft and a small custom training loop.
 
-Frozen base weights in fp16 (or bf16), LoRA parameters in fp32, autocast,
-gradient checkpointing, loss only on the assistant answer.  The adapter is
+Frozen base weights in fp16, LoRA parameters in fp32, fp16 autocast with a
+loss scaler, gradient checkpointing, loss only on the assistant answer.
+Precision ``float16res`` (default) keeps Gemma 3's residual stream in fp32 to
+avoid fp16 overflow (see ``hw4.backends``); ``bfloat16`` is the slow fallback.  The adapter is
 saved after every epoch (``epoch<N>/``) and at the end (``final/``).
 If the loss is non-finite for ``NAN_PATIENCE`` micro-batches in a row the run
 aborts with exit code 3 so the caller can retry with another precision.
@@ -37,7 +39,7 @@ class TrainConfig:
     base: str
     data: tuple[str, ...]
     out_dir: str
-    precision: str = "float16"
+    precision: str = "float16res"
     epochs: int = 2
     max_steps: int | None = None
     time_cap_min: float = 120.0
@@ -120,7 +122,7 @@ def build_model(cfg: TrainConfig, torch: Any) -> tuple[Any, Any, bool]:
 
     name = MODELS.get(cfg.base, cfg.base)
     tokenizer = AutoTokenizer.from_pretrained(name)
-    model = load_causal_lm(name, dtype=getattr(torch, cfg.precision), device_map={"": 0}, attn_implementation="eager")
+    model = load_causal_lm(name, cfg.precision, device_map={"": 0}, attn_implementation="eager")
     model.config.use_cache = False
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.enable_input_require_grads()
@@ -152,18 +154,21 @@ def train(cfg: TrainConfig) -> dict:
     optimizer = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=0.0)
     warmup = max(1, int(cfg.warmup_ratio * total_steps))
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: lr_factor(s, total_steps, warmup))
-    use_scaler = cfg.precision == "float16"
+    use_scaler = cfg.precision in ("float16", "float16res")
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
-    amp_dtype = getattr(torch, cfg.precision)
+    amp_dtype = torch.float16 if use_scaler else getattr(torch, cfg.precision)
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     out = Path(cfg.out_dir)
-    state = {"step": 0, "epochs_done": 0, "losses": [], "bad": 0, "stopped": "completed"}
+    state = {"step": 0, "epochs_done": 0, "losses": [], "bad": 0, "stopped": "completed", "tokens": 0}
     model.train()
+    state["train_start"] = time.monotonic()
+    log.info("model and data ready in %.0fs", state["train_start"] - start)
 
     for epoch in range(cfg.epochs):
         batches = make_batches(examples, cfg.micro_batch, rng)
         for i, batch in enumerate(batches):
             inputs = {k: v.to(model.device) for k, v in collate(batch, pad_id, multimodal, torch).items()}
+            state["tokens"] += int(inputs["attention_mask"].sum())
             with torch.autocast("cuda", dtype=amp_dtype):
                 loss = model(**inputs).loss / cfg.grad_accum
             if not torch.isfinite(loss):
@@ -202,8 +207,9 @@ def _log_progress(state: dict, cfg: TrainConfig, total: int, start: float, sched
     if state["step"] % cfg.log_every and state["step"] != total:
         return
     recent = state["losses"][-cfg.log_every * cfg.grad_accum :]
-    log.info("step %d/%d loss %.4f lr %.2e %.0fs", state["step"], total, sum(recent) / max(1, len(recent)),
-             scheduler.get_last_lr()[0], time.monotonic() - start)
+    elapsed = time.monotonic() - state["train_start"]
+    log.info("step %d/%d loss %.4f lr %.2e %.0fs %.0f tok/s", state["step"], total, sum(recent) / max(1, len(recent)),
+             scheduler.get_last_lr()[0], elapsed, state["tokens"] / max(elapsed, 1e-6))
 
 
 def _finish(model: Any, tokenizer: Any, out: Path, cfg: TrainConfig, state: dict, start: float) -> dict:
@@ -218,6 +224,7 @@ def _finish(model: Any, tokenizer: Any, out: Path, cfg: TrainConfig, state: dict
         "epochs_done": state["epochs_done"],
         "final_loss": round(sum(tail) / len(tail), 4) if tail else None,
         "minutes": round((time.monotonic() - start) / 60, 1),
+        "train_tokens": state["tokens"],
     }
     out.mkdir(parents=True, exist_ok=True)
     (out / "train_meta.json").write_text(json.dumps(meta, indent=2))
@@ -229,7 +236,7 @@ def main() -> None:
     parser.add_argument("--base", required=True, help="alias (gemma, mamay) or hub id")
     parser.add_argument("--data", required=True, nargs="+", help="teacher jsonl files")
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--precision", choices=["float16", "bfloat16"], default="float16")
+    parser.add_argument("--precision", choices=["float16", "float16res", "bfloat16"], default="float16res")
     parser.add_argument("--epochs", type=int, default=run_sizes().sft_epochs)
     parser.add_argument("--max-steps", type=int, default=run_sizes().sft_max_steps)
     parser.add_argument("--time-cap-min", type=float, default=120.0)

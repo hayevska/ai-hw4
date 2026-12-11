@@ -1,14 +1,30 @@
 import json
 import time
 
+import pandas as pd
+import pytest
+
 from hw4 import pipeline
 from hw4.config import SMOKE
-from hw4.pipeline import Ctx, StageSpec, choose_base, expand_strategies, pick_best, run_stage
+from hw4.data import resolve_data_dir
+from hw4.pipeline import (
+    Ctx, StageSpec, choose_base, estimate_test_minutes, expand_strategies, parse_stages, pick_best, run_stage,
+    single_candidates, val_accuracies,
+)
 
 
-def _ctx(tmp_path, minutes_left: float = 600) -> Ctx:
+def _ctx(tmp_path, minutes_left: float = 600, selected=None) -> Ctx:
     return Ctx(root=tmp_path, sizes=SMOKE, smoke=True, deadline=time.monotonic() + minutes_left * 60, gpus=2,
-               summary={"stages": {}})
+               selected=selected, summary={"stages": {}})
+
+
+def _spec(name, fn, est=1, cap=5, reserve=0):
+    return StageSpec(name, fn, (est, est), (cap, cap), (reserve, reserve))
+
+
+def _metrics(root, name, acc, n=20):
+    (root / "results").mkdir(parents=True, exist_ok=True)
+    (root / "results" / f"{name}_metrics.json").write_text(json.dumps({"name": name, "n": n, "accuracy": acc}))
 
 
 def test_pick_best_ties_and_filter():
@@ -21,11 +37,32 @@ def test_pick_best_ties_and_filter():
 def test_choose_base_uses_val_only():
     accs = {"gemma__pot": 0.88, "mamay__cot": 0.86, "sft_A__sft": 0.99}
     assert choose_base(accs, ["gemma", "mamay"]) == "gemma"
-    assert choose_base({}, ["mamay"]) == "mamay"
+    assert choose_base({}, ["gemma", "mamay"]) == "mamay"
+
+
+def test_val_accuracies_ignores_partial_runs(tmp_path):
+    _metrics(tmp_path, "mamay__cot", 0.8)
+    _metrics(tmp_path, "gemma__cot", 0.9, n=7)
+    assert val_accuracies(_ctx(tmp_path)) == {"mamay__cot": 0.8}
 
 
 def test_expand_strategies_adds_sources_once():
     assert expand_strategies(["cot", "cot_pot"]) == ["cot", "pot", "sc_cot", "sc_pot", "cot_pot"]
+
+
+def test_single_candidates_chain_ends_with_default():
+    accs = {"sft_A__sc_sft": 0.97, "sft_A__sft": 0.95, "mamay__cot": 0.85, "gemma__cot_pot": 0.9}
+    chain = single_candidates(accs, lambda n: True, "mamay__cot")
+    # single-pass first (sft_A__sft, mamay__cot), then others; top 3 kept; default moved to the end
+    assert chain == ["sft_A__sft", "sft_A__sc_sft", "mamay__cot"]
+    assert single_candidates({}, lambda n: True, "mamay__cot") == ["mamay__cot"]
+
+
+def test_parse_stages():
+    assert parse_stages("") is None
+    assert parse_stages("s4, S5") == {"s4", "s5"}
+    with pytest.raises(ValueError):
+        parse_stages("s9")
 
 
 def test_run_stage_isolates_failures_and_resumes(tmp_path):
@@ -33,32 +70,68 @@ def test_run_stage_isolates_failures_and_resumes(tmp_path):
     calls = []
 
     def boom(_ctx):
-        raise RuntimeError("bad")
+        raise pipeline.StageError("bad", {"detail": 1})
 
     def ok(_ctx):
         calls.append(1)
         return {"x": 1}
 
-    run_stage(ctx, StageSpec("s_fail", boom, (1, 1), (5, 5)), reserve_min=0)
-    run_stage(ctx, StageSpec("s_ok", ok, (1, 1), (5, 5)), reserve_min=0)
-    run_stage(ctx, StageSpec("s_ok", ok, (1, 1), (5, 5)), reserve_min=0)
-    assert json.loads((tmp_path / "s_fail" / "stage_manifest.json").read_text())["status"] == "failed"
+    run_stage(ctx, _spec("s1_fail", boom))
+    run_stage(ctx, _spec("s2_ok", ok))
+    run_stage(ctx, _spec("s2_ok", ok))
+    manifest = json.loads((tmp_path / "s1_fail" / "stage_manifest.json").read_text())
+    assert manifest["status"] == "failed" and manifest["info"] == {"detail": 1}
     assert calls == [1]
     summary = json.loads((tmp_path / "results" / "summary.json").read_text())
-    assert summary["failures"] == {"s_fail": "RuntimeError: bad"}
+    assert summary["failures"] == {"s1_fail": "StageError: bad"}
+
+
+def test_selected_stages_rerun_and_others_are_skipped(tmp_path):
+    calls = []
+    first = _ctx(tmp_path)
+    run_stage(first, _spec("s4_x", lambda c: calls.append("s4") or {}))
+    selected = _ctx(tmp_path, selected={"s4"})
+    run_stage(selected, _spec("s4_x", lambda c: calls.append("s4") or {}))
+    run_stage(selected, _spec("s5_y", lambda c: calls.append("s5") or {}))
+    assert calls == ["s4", "s4"]
+    assert not (tmp_path / "s5_y").exists()
 
 
 def test_time_guard_skips_stage(tmp_path):
     ctx = _ctx(tmp_path, minutes_left=10)
-    run_stage(ctx, StageSpec("s_long", lambda c: {}, (100, 30), (200, 60)), reserve_min=5)
-    assert json.loads((tmp_path / "s_long" / "stage_manifest.json").read_text())["status"] == "skipped_time"
+    run_stage(ctx, _spec("s3_long", lambda c: {}, est=30, cap=60, reserve=5))
+    assert json.loads((tmp_path / "s3_long" / "stage_manifest.json").read_text())["status"] == "skipped_time"
 
 
-def test_s6_copies_fallback_when_nothing_is_runnable(tmp_path, monkeypatch):
+def test_estimate_test_minutes_scales_val_time(tmp_path):
+    ctx = _ctx(tmp_path)
+    (tmp_path / "results").mkdir()
+    record = {"split": "val", "tag": "sft_A", "strategy": "sft", "seconds": 60.0, "rows": 20}
+    (tmp_path / "results" / "gen_stats.jsonl").write_text(json.dumps(record) + "\n")
+    assert estimate_test_minutes(ctx, "sft_A", ["sft"]) == pytest.approx(60 * 20 / 20 / 2 / 60 + 3)
+    assert estimate_test_minutes(ctx, "sft_A", ["sft", "sc_sft"]) is None
+
+
+def test_s6_copies_fallback_when_no_test_run_succeeds(tmp_path, monkeypatch):
     ctx = _ctx(tmp_path)
     (tmp_path / "submission_fallback.csv").write_text("id,answer\na,1\n")
-    monkeypatch.setattr(pipeline, "val_accuracies", lambda _ctx: {})
-    info = pipeline.s6_final(ctx)  # copies, does not raise
+    monkeypatch.setattr(pipeline, "run_on_test", lambda *args, **kwargs: [])
+    info = pipeline.s6_final(ctx)
+    assert info["single"] == "copy of submission_fallback.csv"
     assert (tmp_path / "submission_single.csv").read_text() == "id,answer\na,1\n"
-    assert (tmp_path / "submission_sc.csv").exists()
-    assert info["best_single"] is None
+    assert (tmp_path / "submission_sc.csv").read_text() == "id,answer\na,1\n"
+    assert info["single_chain"] == ["mamay__cot"]
+
+
+def test_s6_writes_valid_zero_files_as_last_resort(tmp_path, monkeypatch):
+    try:
+        resolve_data_dir()
+    except FileNotFoundError:
+        pytest.skip("data not available")
+    ctx = _ctx(tmp_path)
+    monkeypatch.setattr(pipeline, "run_on_test", lambda *args, **kwargs: [])
+    with pytest.raises(pipeline.StageError):
+        pipeline.s6_final(ctx)
+    for name in ("submission_single.csv", "submission_sc.csv"):
+        frame = pd.read_csv(tmp_path / name, dtype=str)
+        assert len(frame) == SMOKE.test_rows and set(frame["answer"]) == {"0"}

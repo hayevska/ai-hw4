@@ -1,27 +1,29 @@
-"""Overnight pipeline S0..S7 for one unattended Kaggle session.
+"""Overnight pipeline for one unattended Kaggle session, ordered for score first.
 
 The orchestrator itself is CPU-only.  Every GPU step runs as a subprocess
 pinned to one GPU (``CUDA_VISIBLE_DEVICES``), so memory is always released and
 time caps are enforced with timeouts.  Two GPUs = two parallel lanes.
 
-Stages (each writes ``<out>/<stage>/stage_manifest.json``; a stage marked done
-is skipped on rerun):
-  s0_smoke     backend choice per model: vllm:float16 > hf:float16 > hf:bfloat16
-  s1_fallback  val CoT for both models, test CoT with the better one -> submission_fallback.csv
-  s2_prompting 8 strategies on val for both models
-  s3_teacher   Qwen3-4B teacher data (real + synthetic), rejection sampling
-  s4_sft       LoRA runs A (real) and B (real + synthetic) on the better base model
-  s5_eval_sft  A and B on val (greedy + self-consistency)
-  s6_final     best single-pass and best self-consistency config on test
-  s7_upload    best adapter to the HF Hub (optional)
+Stages, in run order (each writes ``<out>/<stage>/stage_manifest.json``; a stage
+marked done is skipped on rerun unless it is selected explicitly):
+  s0_smoke      precision per model (hf:float16res > hf:bfloat16); vLLM venv + check for the teacher
+  s1_fallback   val CoT for both models, test CoT with the better one -> submission_fallback.csv
+  s3_teacher    Qwen3-4B teacher data (real + synthetic), rejection sampling
+  s4_sft        LoRA runs A (real) and B (real + synthetic) on the better base model
+  s5_eval_sft   A and B on val (greedy + self-consistency)
+  s6_final      best single-pass and best self-consistency config on test (always writes both files)
+  s2_prompting  extra prompting strategies on val; self-consistency only for the best config
+  s6b_refresh   s6 again, in case s2 found a better config (reuses existing test predictions)
+  s7_upload     best adapter to the HF Hub (optional)
 Selection always uses val accuracy, never test.
 
-Usage: python -m hw4.pipeline [--budget-hours 10]   (SMOKE=1 for the small run)
+Usage: python -m hw4.pipeline [--budget-hours 10] [--stages s4,s5]   (SMOKE=1 for the small run)
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import logging
 import os
@@ -39,18 +41,30 @@ from typing import Any
 
 import pandas as pd
 
-from hw4.config import MODELS, SC_TEMPERATURE, TEACHER_MODEL, RunSizes, is_smoke, out_dir, run_sizes
-from hw4.data import REPO_ROOT, VAL_SIZE, load_sample_submission
+from hw4.config import (
+    DEFAULT_MODEL, HF_PRECISIONS, MODELS, SC_TEMPERATURE, TEACHER_MODEL, RunSizes, is_smoke, out_dir, run_sizes,
+)
+from hw4.data import REPO_ROOT, VAL_SIZE, load_sample_submission, load_test
 from hw4.infer import DERIVED, SINGLE_PASS, finalize, pred_path
-from hw4.make_submission import build_submission, check_submission
+from hw4.make_submission import FALLBACK_ANSWER, build_submission, check_submission
 
 log = logging.getLogger("pipeline")
 TIMEOUT_RC = -999
 NAN_RC = 3
-PROMPT_STRATEGIES = ["direct", "cot", "fewshot", "plan", "pot", "sc_cot", "sc_pot", "cot_pot"]
+EXTRA_PROMPT_STRATEGIES = ["cot", "direct", "fewshot", "plan", "pot"]
 SFT_STRATEGIES = ["sft", "sc_sft"]
 SMOKE_CHECK_CAP_MIN = (15, 8)
+TORCHAO_MIN_VERSION = (0, 16)
+MAX_SINGLE_ATTEMPTS = 3
 VLLM_VENV = Path(os.environ.get("HW4_VLLM_VENV", "/tmp/vllm-env"))
+
+
+class StageError(RuntimeError):
+    """A stage failure that still carries the stage's details for its manifest."""
+
+    def __init__(self, message: str, info: dict):
+        super().__init__(message)
+        self.info = info
 
 
 @dataclass(frozen=True)
@@ -59,6 +73,11 @@ class StageSpec:
     run: Callable[["Ctx"], dict]
     est_min: tuple[float, float]  # (full, smoke) expected duration
     cap_min: tuple[float, float]  # (full, smoke) hard cap
+    reserve_min: tuple[float, float]  # (full, smoke) time kept free for the stages after it
+
+    @property
+    def sid(self) -> str:
+        return self.name.split("_", 1)[0]
 
 
 @dataclass
@@ -68,6 +87,7 @@ class Ctx:
     smoke: bool
     deadline: float
     gpus: int
+    selected: set[str] | None = None
     stage_deadline: float = 0.0
     summary: dict = field(default_factory=dict)
 
@@ -76,6 +96,9 @@ class Ctx:
 
     def path(self, *parts: str) -> Path:
         return self.root.joinpath(*parts)
+
+    def wants(self, sid: str) -> bool:
+        return self.selected is None or sid in self.selected
 
 
 # ---------------------------------------------------------------- subprocesses
@@ -143,6 +166,30 @@ def note(message: str) -> None:
     log.info(message)
 
 
+# ---------------------------------------------------------------- environment
+
+
+def _version_tuple(version: str) -> tuple[int, ...]:
+    parts = []
+    for piece in version.split(".")[:3]:
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        parts.append(int(digits or 0))
+    return tuple(parts)
+
+
+def remove_old_torchao() -> None:
+    """peft refuses to work with an old torchao; torchao is not needed here, so remove it."""
+    try:
+        version = importlib.metadata.version("torchao")
+    except importlib.metadata.PackageNotFoundError:
+        return
+    if _version_tuple(version) >= TORCHAO_MIN_VERSION:
+        return
+    rc = subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"],
+                        capture_output=True, text=True).returncode
+    note(f"torchao {version} is older than {TORCHAO_MIN_VERSION} (peft needs newer): uninstall rc={rc}")
+
+
 # ---------------------------------------------------------------- helpers
 
 
@@ -150,17 +197,31 @@ def python_for(spec: str) -> str:
     return str(VLLM_VENV / "bin" / "python") if spec.startswith("vllm") else sys.executable
 
 
+def sc_k_for(ctx: Ctx, tag: str) -> int:
+    return ctx.sizes.sc_k if tag.startswith("sft_") else ctx.sizes.prompt_sc_k
+
+
 def infer_args(ctx: Ctx, model: str, tag: str, spec: str, split: str, strategies: list[str],
                shard: tuple[int, int] = (0, 1), adapter: str | None = None) -> list[str]:
     limit = ctx.sizes.val_rows if split == "val" else ctx.sizes.test_rows
     args = ["hw4.infer", "--model", model, "--tag", tag, "--backend", spec, "--split", split,
-            "--strategies", ",".join(strategies), "--k", str(ctx.sizes.sc_k), "--out-dir", str(ctx.root),
+            "--strategies", ",".join(strategies), "--k", str(sc_k_for(ctx, tag)), "--out-dir", str(ctx.root),
             "--shard", f"{shard[0]}/{shard[1]}"]
     if limit:
         args += ["--limit", str(limit)]
     if adapter:
         args += ["--adapter", adapter]
     return args
+
+
+def expand_strategies(strategies: list[str]) -> list[str]:
+    """Add the sources a derived strategy needs, keeping order and uniqueness."""
+    out: list[str] = []
+    for name in strategies:
+        for item in (*DERIVED.get(name, ()), name):
+            if item not in out:
+                out.append(item)
+    return out
 
 
 def run_on_test(ctx: Ctx, runtime: dict, tag: str, strategies: list[str]) -> list[str]:
@@ -176,16 +237,6 @@ def run_on_test(ctx: Ctx, runtime: dict, tag: str, strategies: list[str]) -> lis
     return finalize(ctx.root, tag, needed, "test", ctx.sizes.test_rows, ctx.gpus)
 
 
-def expand_strategies(strategies: list[str]) -> list[str]:
-    """Add the sources a derived strategy needs, keeping order and uniqueness."""
-    out: list[str] = []
-    for name in strategies:
-        for item in (*DERIVED.get(name, ()), name):
-            if item not in out:
-                out.append(item)
-    return out
-
-
 def val_accuracies(ctx: Ctx) -> dict[str, float]:
     """Accuracy of every finished val run with the full val size, keyed ``tag__strategy``."""
     expected = ctx.sizes.val_rows or VAL_SIZE
@@ -197,10 +248,14 @@ def val_accuracies(ctx: Ctx) -> dict[str, float]:
     return accs
 
 
+def ranked(accs: dict[str, float], keep: Callable[[str], bool]) -> list[str]:
+    """Names passing ``keep``, best val accuracy first; ties alphabetical."""
+    return sorted((n for n in accs if keep(n)), key=lambda n: (-accs[n], n))
+
+
 def pick_best(accs: dict[str, float], keep: Callable[[str], bool]) -> str | None:
-    """Highest accuracy among names passing ``keep``; ties go to the alphabetically first name."""
-    candidates = sorted(name for name in accs if keep(name))
-    return max(candidates, key=lambda n: accs[n], default=None)
+    names = ranked(accs, keep)
+    return names[0] if names else None
 
 
 def strategy_of(name: str) -> str:
@@ -214,20 +269,11 @@ def tag_of(name: str) -> str:
 def choose_base(accs: dict[str, float], usable: list[str]) -> str | None:
     """Base model for SFT: the one with the best prompting accuracy on val."""
     best = pick_best(accs, lambda n: tag_of(n) in usable)
-    return tag_of(best) if best else (usable[0] if usable else None)
+    return tag_of(best) if best else default_model(usable)
 
 
-def write_submission(ctx: Ctx, tag: str, strategy: str, filename: str) -> str:
-    preds = pd.read_csv(pred_path(ctx.root, tag, strategy, "test"), dtype=str, keep_default_na=False)
-    sample = load_sample_submission()
-    if ctx.sizes.test_rows:
-        sample = sample[sample["id"].isin(preds["id"])].reset_index(drop=True)
-    submission = build_submission(preds, sample)
-    problems = check_submission(submission, sample)
-    if problems:
-        raise ValueError(f"{filename}: {problems}")
-    submission.to_csv(ctx.path(filename), index=False)
-    return filename
+def default_model(usable: list[str]) -> str:
+    return DEFAULT_MODEL if DEFAULT_MODEL in usable or not usable else usable[0]
 
 
 def load_json(path: Path) -> dict:
@@ -238,21 +284,58 @@ def backends(ctx: Ctx) -> dict:
     return load_json(ctx.path("s0_smoke", "backends.json"))
 
 
-def runtime_for(ctx: Ctx, tag: str) -> dict | None:
-    """How to run a tag: base models from S0, SFT runs from S4."""
+def usable_models(ctx: Ctx) -> list[str]:
     chosen = backends(ctx)
+    return [m for m in MODELS if chosen.get(m, {}).get("spec")]
+
+
+def runtime_for(ctx: Ctx, tag: str) -> dict | None:
+    """How to run a tag: base models from S0 (bf16 if S0 has no answer), SFT runs from S4."""
     if tag in MODELS:
-        spec = chosen.get(tag, {}).get("spec")
-        return {"model": tag, "spec": spec} if spec else None
+        spec = backends(ctx).get(tag, {}).get("spec") or f"hf:{HF_PRECISIONS[-1]}"
+        return {"model": tag, "spec": spec}
     run = load_json(ctx.path("s4_sft", "stage_manifest.json")).get("info", {}).get("runs", {}).get(tag)
     if not run or run.get("status") not in ("completed", "time_cap"):
         return None
     return {"model": run["base"], "spec": f"hf:{run['precision']}", "adapter": run["adapter"]}
 
 
-def usable_models(ctx: Ctx) -> list[str]:
-    chosen = backends(ctx)
-    return [m for m in MODELS if chosen.get(m, {}).get("spec")]
+def write_submission(ctx: Ctx, tag: str, strategy: str, filename: str) -> str:
+    preds = pd.read_csv(pred_path(ctx.root, tag, strategy, "test"), dtype=str, keep_default_na=False)
+    sample = _sample(ctx)
+    submission = build_submission(preds, sample)
+    problems = check_submission(submission, sample)
+    if problems:
+        raise ValueError(f"{filename}: {problems}")
+    submission.to_csv(ctx.path(filename), index=False)
+    return filename
+
+
+def _sample(ctx: Ctx) -> pd.DataFrame:
+    """sample_submission rows (in SMOKE mode only the test rows that are processed)."""
+    sample = load_sample_submission()
+    if ctx.sizes.test_rows:
+        ids = set(load_test().sort_values("id")["id"].head(ctx.sizes.test_rows))
+        sample = sample[sample["id"].isin(ids)].reset_index(drop=True)
+    return sample
+
+
+def estimate_test_minutes(ctx: Ctx, tag: str, strategies: list[str]) -> float | None:
+    """Test inference time from the measured val generation time of the same runs (None if unknown)."""
+    path = ctx.path("results", "gen_stats.jsonl")
+    if not path.exists():
+        return None
+    records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    seconds, rows = {}, {}
+    for r in records:
+        if r["split"] == "val" and r["tag"] == tag and r["strategy"] in strategies:
+            seconds[r["strategy"]] = r["seconds"]
+            rows[r["strategy"]] = r["rows"]
+    if set(seconds) != {s for s in strategies if s not in DERIVED}:
+        return None
+    test_rows = ctx.sizes.test_rows or len(load_sample_submission())
+    per_gpu = sum(seconds[s] * test_rows / rows[s] for s in seconds) / ctx.gpus
+    return per_gpu / 60 + 3  # + model load
 
 
 # ---------------------------------------------------------------- S0
@@ -266,10 +349,10 @@ def _smoke(ctx: Ctx, model: str, spec: str, gpu: int) -> bool:
     return bool(load_json(out).get("ok"))
 
 
-def _hf_dtype(ctx: Ctx, model: str, gpu: int) -> str | None:
-    for dtype in ("float16", "bfloat16"):
-        if _smoke(ctx, model, f"hf:{dtype}", gpu):
-            return dtype
+def _hf_precision(ctx: Ctx, model: str, gpu: int) -> str | None:
+    for precision in HF_PRECISIONS:
+        if _smoke(ctx, model, f"hf:{precision}", gpu):
+            return precision
     return None
 
 
@@ -304,25 +387,23 @@ def install_vllm(ctx: Ctx) -> bool:
     return True
 
 
+def _teacher_backend(ctx: Ctx) -> str:
+    """vLLM (fp16 works for Qwen3) if it installs and passes the check, else HF fp16."""
+    if install_vllm(ctx) and _smoke(ctx, TEACHER_MODEL, "vllm:float16", gpu=0):
+        return "vllm:float16"
+    return "hf:float16"
+
+
 def s0_smoke(ctx: Ctx) -> dict:
+    """vLLM refuses fp16 for Gemma 3, so it is only tried for the teacher (and only if S3 will run)."""
     models = list(MODELS)
-    vllm_ready, hf_dtypes = in_parallel(
-        lambda: install_vllm(ctx),
-        lambda: run_on_gpus(ctx, [lambda gpu, m=m: _hf_dtype(ctx, m, gpu) for m in models]),
-    )
-    hf = dict(zip(models, hf_dtypes or [None] * len(models)))
-    vllm_ok = dict.fromkeys([*models, "teacher"], False)
-    if vllm_ready:
-        names = [*models, "teacher"]
-        targets = [*models, TEACHER_MODEL]
-        oks = run_on_gpus(ctx, [lambda gpu, t=t: _smoke(ctx, t, "vllm:float16", gpu) for t in targets])
-        vllm_ok.update(zip(names, (bool(ok) for ok in oks)))
-    chosen: dict[str, Any] = {}
-    for model in MODELS:
-        spec = "vllm:float16" if vllm_ok[model] else (f"hf:{hf[model]}" if hf[model] else None)
-        chosen[model] = {"spec": spec, "hf_dtype": hf[model]}
-    chosen["teacher"] = "vllm:float16" if vllm_ok["teacher"] else "hf:float16"
-    chosen["vllm_installed"] = bool(vllm_ready)
+    previous = backends(ctx)
+    precisions = run_on_gpus(ctx, [lambda gpu, m=m: _hf_precision(ctx, m, gpu) for m in models])
+    chosen: dict[str, Any] = {
+        m: {"spec": f"hf:{p}" if p else None, "hf_dtype": p} for m, p in zip(models, precisions)
+    }
+    chosen["teacher"] = _teacher_backend(ctx) if ctx.wants("s3") else previous.get("teacher", "hf:float16")
+    ctx.path("s0_smoke").mkdir(parents=True, exist_ok=True)
     ctx.path("s0_smoke", "backends.json").write_text(json.dumps(chosen, indent=2))
     if not usable_models(ctx):
         raise RuntimeError("no model passed the smoke test")
@@ -332,43 +413,59 @@ def s0_smoke(ctx: Ctx) -> dict:
 # ---------------------------------------------------------------- S1, S2
 
 
-def _val_lanes(ctx: Ctx, strategies: list[str], label: str) -> None:
-    models = usable_models(ctx)
-    specs = {m: backends(ctx)[m]["spec"] for m in models}
-    run_on_gpus(ctx, [
-        lambda gpu, m=m: run_job(ctx, f"{label}_{m}", infer_args(ctx, m, m, specs[m], "val", strategies),
-                                 gpu=gpu, python=python_for(specs[m]))
+def _val_lanes(ctx: Ctx, models: list[str], strategies: list[str], label: str) -> dict[str, int]:
+    """One val job per model (one model load for all strategies); returns return codes."""
+    runtimes = {m: runtime_for(ctx, m) for m in models}
+    codes = run_on_gpus(ctx, [
+        lambda gpu, m=m: run_job(ctx, f"{label}_{m}", infer_args(ctx, m, m, runtimes[m]["spec"], "val", strategies),
+                                 gpu=gpu, python=python_for(runtimes[m]["spec"]))
         for m in models
     ])
     for m in models:
         finalize(ctx.root, m, strategies, "val", ctx.sizes.val_rows)
+    return dict(zip(models, codes))
 
 
 def s1_fallback(ctx: Ctx) -> dict:
-    _val_lanes(ctx, ["cot"], "s1_val")
+    """Fallback submission; if val selection fails, the default model is used without selection."""
+    models = usable_models(ctx) or [DEFAULT_MODEL]
+    codes = _val_lanes(ctx, models, ["cot"], "s1_val")
     accs = val_accuracies(ctx)
-    best = pick_best(accs, lambda n: strategy_of(n) == "cot" and tag_of(n) in usable_models(ctx))
+    best = pick_best(accs, lambda n: strategy_of(n) == "cot" and tag_of(n) in models)
+    tag = tag_of(best) if best else default_model(models)
     if best is None:
-        raise RuntimeError("no val CoT result")
-    tag = tag_of(best)
+        note(f"s1: no val CoT result, using default model {tag}")
     if "cot" not in run_on_test(ctx, runtime_for(ctx, tag), tag, ["cot"]):
-        raise RuntimeError("test CoT did not finish")
+        raise RuntimeError(f"test CoT for {tag} did not finish")
     write_submission(ctx, tag, "cot", "submission_fallback.csv")
-    return {"model": tag, "val_cot": accs[best], "file": "submission_fallback.csv"}
+    return {"model": tag, "selected_by_val": best is not None, "val_cot": accs.get(best or ""), "rc": codes,
+            "file": "submission_fallback.csv"}
 
 
 def s2_prompting(ctx: Ctx) -> dict:
-    if not usable_models(ctx):
+    """Extra single-pass strategies for both models, then self-consistency for the best config only."""
+    models = usable_models(ctx)
+    if not models:
         raise RuntimeError("no usable model")
-    _val_lanes(ctx, PROMPT_STRATEGIES, "s2_val")
+    codes = _val_lanes(ctx, models, EXTRA_PROMPT_STRATEGIES, "s2_val")
     accs = val_accuracies(ctx)
-    return {name: acc for name, acc in accs.items() if tag_of(name) in MODELS}
+    best = pick_best(accs, lambda n: tag_of(n) in models and strategy_of(n) in ("cot", "pot"))
+    info: dict[str, Any] = {"rc": codes, "sc_for": best}
+    if best:
+        tag = tag_of(best)
+        sc = "sc_pot" if strategy_of(best) == "pot" else "sc_cot"
+        info["rc_sc"] = _val_lanes(ctx, [tag], [sc, "cot_pot"], "s2_sc")
+    info["val"] = {n: a for n, a in val_accuracies(ctx).items() if tag_of(n) in MODELS}
+    failed = {m: rc for m, rc in {**codes, **info.get("rc_sc", {})}.items() if rc != 0}
+    if failed:
+        raise StageError(f"val jobs did not finish: {failed} (finished results are kept)", info)
+    return info
 
 
 # ---------------------------------------------------------------- S3
 
 
-def _teacher(ctx: Ctx, source: str, gpu: int, samples: int) -> bool:
+def _teacher(ctx: Ctx, source: str, gpu: int, samples: int, keep: int) -> bool:
     out = ctx.path("s3_teacher")
     if (out / f"teacher_{source}_passrate.csv").exists():
         return True
@@ -377,7 +474,7 @@ def _teacher(ctx: Ctx, source: str, gpu: int, samples: int) -> bool:
         specs.append("hf:float16")
     for spec in specs:
         args = ["hw4.teacher", "--source", source, "--backend", spec, "--samples", str(samples),
-                "--out-dir", str(out)]
+                "--keep", str(keep), "--out-dir", str(out)]
         if source == "synth":
             args += ["--synth-csv", str(out / "synth.csv")]
         elif ctx.sizes.train_rows:
@@ -391,13 +488,14 @@ def s3_teacher(ctx: Ctx) -> dict:
     synth_csv = ctx.path("s3_teacher", "synth.csv")
     synth_csv.parent.mkdir(parents=True, exist_ok=True)
     if not synth_csv.exists():
-        run_job(ctx, "synth", ["hw4.synth", "--out", str(synth_csv), "--per-skill", str(ctx.sizes.synth_per_skill)], gpu=None)
+        run_job(ctx, "synth", ["hw4.synth", "--out", str(synth_csv), "--per-skill", str(ctx.sizes.synth_per_skill)],
+                gpu=None)
     samples = ctx.sizes.teacher_samples
     real_ok, synth_ok = run_on_gpus(ctx, [
-        lambda gpu: _teacher(ctx, "real", gpu, samples),
-        lambda gpu: _teacher(ctx, "synth", gpu, max(1, samples // 2)),
+        lambda gpu: _teacher(ctx, "real", gpu, samples, keep=2),
+        lambda gpu: _teacher(ctx, "synth", gpu, max(1, samples // 2), keep=1),
     ])
-    info = {"real": bool(real_ok), "synth": bool(synth_ok)}
+    info: dict[str, Any] = {"real": bool(real_ok), "synth": bool(synth_ok)}
     for source in ("real", "synth"):
         path = ctx.path("s3_teacher", f"teacher_{source}.jsonl")
         info[f"{source}_samples"] = sum(1 for _ in open(path, encoding="utf-8")) if path.exists() else 0
@@ -410,12 +508,14 @@ def s3_teacher(ctx: Ctx) -> dict:
 
 
 def _train(ctx: Ctx, run: str, base: str, data: list[str], precision: str, gpu: int) -> dict:
+    """Train one LoRA run; a non-finite loss restarts it in bf16."""
     out = ctx.path("adapters", run)
     meta = load_json(out / "train_meta.json")
     if meta.get("status") in ("completed", "time_cap"):
-        return {**meta, "precision": meta["config"]["precision"]}
-    cap = max(5.0, ctx.remaining_min(ctx.stage_deadline) - 10)
-    for attempt in [precision] + (["bfloat16"] if precision == "float16" else []):
+        return {**meta, "precision": meta["config"]["precision"], "rc": 0}
+    rc = None
+    for attempt in [precision] + (["bfloat16"] if precision != "bfloat16" else []):
+        cap = max(3.0, ctx.remaining_min(ctx.stage_deadline) - 5)
         args = ["hw4.sft", "--base", base, "--data", *data, "--out-dir", str(out), "--precision", attempt,
                 "--epochs", str(ctx.sizes.sft_epochs), "--time-cap-min", f"{cap:.0f}"]
         if ctx.sizes.sft_max_steps:
@@ -425,29 +525,32 @@ def _train(ctx: Ctx, run: str, base: str, data: list[str], precision: str, gpu: 
         if rc != NAN_RC:
             break
         note(f"sft {run}: non-finite loss with {attempt}")
-        cap = max(5.0, ctx.remaining_min(ctx.stage_deadline) - 10)
     return {**meta, "precision": meta.get("config", {}).get("precision"), "rc": rc}
 
 
 def s4_sft(ctx: Ctx) -> dict:
     base = choose_base(val_accuracies(ctx), usable_models(ctx))
-    if base is None:
-        raise RuntimeError("no usable base model")
-    precision = backends(ctx)[base].get("hf_dtype") or "float16"
-    real = str(ctx.path("s3_teacher", "teacher_real.jsonl"))
+    precision = backends(ctx).get(base, {}).get("hf_dtype") or HF_PRECISIONS[0]
+    real = ctx.path("s3_teacher", "teacher_real.jsonl")
     synth = ctx.path("s3_teacher", "teacher_synth.jsonl")
-    plans = {"sft_A": [real]}
+    if not real.exists():
+        raise RuntimeError("no teacher data (run s3 first)")
+    plans = {"sft_A": [str(real)]}
     if synth.exists() and synth.stat().st_size:
-        plans["sft_B"] = [real, str(synth)]
+        plans["sft_B"] = [str(real), str(synth)]
     tasks = [lambda gpu, r=r, d=d: _train(ctx, r, base, d, precision, gpu) for r, d in plans.items()]
     metas = dict(zip(plans, run_on_gpus(ctx, tasks)))
     runs = {
         run: {"base": base, "status": (meta or {}).get("status"), "precision": (meta or {}).get("precision"),
-              "adapter": str(ctx.path("adapters", run, "final")), "data": plans[run],
-              "steps": (meta or {}).get("steps"), "final_loss": (meta or {}).get("final_loss")}
+              "adapter": str(ctx.path("adapters", run, "final")), "data": plans[run], "rc": (meta or {}).get("rc"),
+              "steps": (meta or {}).get("steps"), "final_loss": (meta or {}).get("final_loss"),
+              "minutes": (meta or {}).get("minutes"), "train_tokens": (meta or {}).get("train_tokens")}
         for run, meta in metas.items()
     }
-    return {"base": base, "runs": runs}
+    info = {"base": base, "runs": runs}
+    if not any(r["status"] in ("completed", "time_cap") for r in runs.values()):
+        raise StageError(f"no SFT run finished: { {r: v['rc'] for r, v in runs.items()} }", info)
+    return info
 
 
 def s5_eval_sft(ctx: Ctx) -> dict:
@@ -455,7 +558,7 @@ def s5_eval_sft(ctx: Ctx) -> dict:
     if not tags:
         raise RuntimeError("no finished SFT run")
     runtimes = {t: runtime_for(ctx, t) for t in tags}
-    run_on_gpus(ctx, [
+    codes = run_on_gpus(ctx, [
         lambda gpu, t=t: run_job(ctx, f"s5_{t}", infer_args(
             ctx, runtimes[t]["model"], t, runtimes[t]["spec"], "val", SFT_STRATEGIES, adapter=runtimes[t]["adapter"]),
             gpu=gpu)
@@ -463,45 +566,90 @@ def s5_eval_sft(ctx: Ctx) -> dict:
     ])
     for tag in tags:
         finalize(ctx.root, tag, SFT_STRATEGIES, "val", ctx.sizes.val_rows)
-    return {n: a for n, a in val_accuracies(ctx).items() if tag_of(n).startswith("sft_")}
+    accs = {n: a for n, a in val_accuracies(ctx).items() if tag_of(n).startswith("sft_")}
+    if not accs:
+        raise RuntimeError(f"no SFT val result, rc={dict(zip(tags, codes))}")
+    return accs
 
 
 # ---------------------------------------------------------------- S6, S7
 
 
-def _runnable(ctx: Ctx, name: str) -> bool:
-    return runtime_for(ctx, tag_of(name)) is not None
+def _produce(ctx: Ctx, name: str, filename: str, info: dict) -> bool:
+    """Test predictions for ``tag__strategy`` (if they fit in the time left) and the submission file."""
+    tag, strategy = tag_of(name), strategy_of(name)
+    runtime = runtime_for(ctx, tag)
+    if runtime is None:
+        return False
+    needed = expand_strategies([strategy])
+    missing = [s for s in needed if not pred_path(ctx.root, tag, s, "test").exists()]
+    estimate = estimate_test_minutes(ctx, tag, missing) if missing else 0.0
+    left = ctx.remaining_min(ctx.stage_deadline)
+    if estimate is not None and estimate > left:
+        info.setdefault("skipped", []).append(f"{name}: needs ~{estimate:.0f} min, {left:.0f} left")
+        return False
+    try:
+        if strategy not in run_on_test(ctx, runtime, tag, [strategy]):
+            info.setdefault("errors", []).append(f"{name}: test predictions incomplete")
+            return False
+        write_submission(ctx, tag, strategy, filename)
+    except Exception as exc:
+        info.setdefault("errors", []).append(f"{name}: {type(exc).__name__}: {exc}")
+        return False
+    return True
+
+
+def _write_zero_submission(ctx: Ctx, filename: str) -> None:
+    sample = _sample(ctx)
+    pd.DataFrame({"id": sample["id"], "answer": FALLBACK_ANSWER}).to_csv(ctx.path(filename), index=False)
 
 
 def s6_final(ctx: Ctx) -> dict:
+    """Always leaves a valid submission_single.csv and submission_sc.csv.
+
+    single: best single-pass val config -> best val config of any kind -> default model CoT
+            -> copy of submission_fallback.csv -> all-zero file (reported as failure)
+    sc:     best self-consistency val config -> copy of submission_single.csv
+    """
     accs = val_accuracies(ctx)
-    best_single = pick_best(accs, lambda n: strategy_of(n) in SINGLE_PASS and _runnable(ctx, n))
-    best_sc = pick_best(accs, lambda n: strategy_of(n) not in SINGLE_PASS and _runnable(ctx, n))
-    info: dict[str, Any] = {"best_single": best_single, "best_sc": best_sc}
-    for key, name, filename in (("single", best_single, "submission_single.csv"), ("sc", best_sc, "submission_sc.csv")):
-        if name is None:
-            continue
-        tag, strategy = tag_of(name), strategy_of(name)
-        try:
-            if strategy in run_on_test(ctx, runtime_for(ctx, tag), tag, [strategy]):
-                info[key] = write_submission(ctx, tag, strategy, filename)
-                info[f"{key}_val_acc"] = accs[name]
-        except Exception as exc:
-            info[f"{key}_error"] = f"{type(exc).__name__}: {exc}"
-    # Keep both files present: single falls back to the S1 file, sc to the single file.
+
+    def runnable(name: str) -> bool:
+        return runtime_for(ctx, tag_of(name)) is not None
+
+    single_chain = single_candidates(accs, runnable, f"{default_model(usable_models(ctx))}__cot")
+    info: dict[str, Any] = {"single_chain": single_chain}
+    for name in single_chain:
+        if _produce(ctx, name, "submission_single.csv", info):
+            info.update(single=name, single_val_acc=accs.get(name))
+            break
+    for name in ranked(accs, lambda n: strategy_of(n) not in SINGLE_PASS and runnable(n))[:2]:
+        if _produce(ctx, name, "submission_sc.csv", info):
+            info.update(sc=name, sc_val_acc=accs.get(name))
+            break
     for key, source, target in (("single", "submission_fallback.csv", "submission_single.csv"),
                                 ("sc", "submission_single.csv", "submission_sc.csv")):
         if key not in info and ctx.path(source).exists():
             shutil.copy(ctx.path(source), ctx.path(target))
-            info[key] = f"{target} (copy of {source})"
+            info[key] = f"copy of {source}"
     if "single" not in info:
-        raise RuntimeError("no submission produced")
+        for target in ("submission_single.csv", "submission_sc.csv"):
+            _write_zero_submission(ctx, target)
+        info.update(single="all-zero file", sc="all-zero file")
+        raise StageError("no predictions available, all-zero files written", info)
     return info
+
+
+def single_candidates(accs: dict[str, float], runnable: Callable[[str], bool], default: str) -> list[str]:
+    """Single-pass configs by val accuracy, then any config, capped; the default config always last."""
+    chain = ranked(accs, lambda n: strategy_of(n) in SINGLE_PASS and runnable(n))
+    chain += [n for n in ranked(accs, runnable) if n not in chain]
+    chain = [n for n in chain[:MAX_SINGLE_ATTEMPTS] if n != default]
+    return [*chain, default]
 
 
 def s7_upload(ctx: Ctx) -> dict:
     accs = val_accuracies(ctx)
-    best = pick_best(accs, lambda n: tag_of(n).startswith("sft_") and _runnable(ctx, n))
+    best = pick_best(accs, lambda n: tag_of(n).startswith("sft_") and runtime_for(ctx, tag_of(n)) is not None)
     if best is None:
         return {"status": "skipped: no SFT run"}
     tag = tag_of(best)
@@ -515,32 +663,36 @@ def s7_upload(ctx: Ctx) -> dict:
     return {"adapter": tag, "rc": rc, "log": _tail(ctx.path("logs", "s7_upload.log"), 1)}
 
 
+# Estimates and caps in minutes as (full, smoke); reserve = time kept for later stages.
 STAGES = [
-    StageSpec("s0_smoke", s0_smoke, (20, 10), (45, 20)),
-    StageSpec("s1_fallback", s1_fallback, (25, 4), (70, 10)),
-    StageSpec("s2_prompting", s2_prompting, (45, 4), (120, 10)),
-    StageSpec("s3_teacher", s3_teacher, (50, 5), (120, 10)),
-    StageSpec("s4_sft", s4_sft, (50, 5), (150, 10)),
-    StageSpec("s5_eval_sft", s5_eval_sft, (15, 3), (45, 8)),
+    StageSpec("s0_smoke", s0_smoke, (12, 6), (40, 15), (90, 6)),
+    StageSpec("s1_fallback", s1_fallback, (20, 4), (60, 10), (90, 6)),
+    StageSpec("s3_teacher", s3_teacher, (30, 4), (90, 10), (90, 6)),
+    StageSpec("s4_sft", s4_sft, (30, 5), (150, 12), (90, 6)),
+    StageSpec("s5_eval_sft", s5_eval_sft, (15, 4), (45, 10), (90, 6)),
+    StageSpec("s6_final", s6_final, (1, 1), (24 * 60, 24 * 60), (15, 3)),
+    StageSpec("s2_prompting", s2_prompting, (20, 4), (90, 10), (45, 4)),
+    StageSpec("s6b_refresh", s6_final, (1, 1), (24 * 60, 24 * 60), (15, 3)),
+    StageSpec("s7_upload", s7_upload, (1, 1), (15, 3), (0, 0)),
 ]
-S6_RESERVE_MIN = (150, 6)
-S7_CAP_MIN = (15, 3)
 
 
 # ---------------------------------------------------------------- driver
 
 
-def run_stage(ctx: Ctx, spec: StageSpec, reserve_min: float) -> None:
+def run_stage(ctx: Ctx, spec: StageSpec) -> None:
+    if not ctx.wants(spec.sid):
+        return
     folder = ctx.path(spec.name)
     folder.mkdir(parents=True, exist_ok=True)
     manifest_path = folder / "stage_manifest.json"
     previous = load_json(manifest_path)
-    if previous.get("status") == "done":
+    if previous.get("status") == "done" and ctx.selected is None:
         note(f"{spec.name}: done earlier, skipped")
         ctx.summary["stages"][spec.name] = previous
         return
     idx = 1 if ctx.smoke else 0
-    available = ctx.remaining_min() - reserve_min
+    available = ctx.remaining_min() - spec.reserve_min[idx]
     record: dict[str, Any] = {"stage": spec.name, "started": datetime.now().isoformat(timespec="seconds")}
     if available < spec.est_min[idx]:
         record.update(status="skipped_time", minutes=0, info={"available_min": round(available, 1)})
@@ -553,7 +705,7 @@ def run_stage(ctx: Ctx, spec: StageSpec, reserve_min: float) -> None:
         try:
             record.update(status="done", info=spec.run(ctx))
         except Exception as exc:
-            record.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+            record.update(status="failed", error=f"{type(exc).__name__}: {exc}", info=getattr(exc, "info", {}))
             log.error("%s failed:\n%s", spec.name, traceback.format_exc())
         record["minutes"] = round((time.monotonic() - start) / 60, 1)
         note(f"{spec.name}: {record['status']} in {record['minutes']} min")
@@ -564,12 +716,15 @@ def run_stage(ctx: Ctx, spec: StageSpec, reserve_min: float) -> None:
 
 def write_summary(ctx: Ctx) -> None:
     stages = ctx.summary["stages"]
+    final = stages.get("s6b_refresh") or stages.get("s6_final") or {}
+    stats_path = ctx.path("results", "gen_stats.jsonl")
     ctx.summary.update(
         smoke=ctx.smoke,
         val_accuracy=val_accuracies(ctx),
         backends=backends(ctx),
-        chosen=stages.get("s6_final", {}).get("info", {}),
+        chosen=final.get("info", {}),
         failures={n: s.get("error") or s["status"] for n, s in stages.items() if s.get("status") != "done"},
+        throughput=[json.loads(line) for line in stats_path.read_text().splitlines()] if stats_path.exists() else [],
     )
     path = ctx.path("results", "summary.json")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -587,7 +742,7 @@ def write_experiment_log(ctx: Ctx) -> None:
         rows.append({
             "run": name, "model": runtime.get("model", tag), "adapter": runtime.get("adapter", ""),
             "strategy": strategy, "backend": runtime.get("spec", ""),
-            "decoding": f"k={ctx.sizes.sc_k} T={SC_TEMPERATURE}" if sampled else "greedy",
+            "decoding": f"k={sc_k_for(ctx, tag)} T={SC_TEMPERATURE}" if sampled else "greedy",
             "val_n": ctx.sizes.val_rows or VAL_SIZE, "val_acc": acc,
         })
     pd.DataFrame(rows).to_csv(ctx.path("results", "experiment_log.csv"), index=False)
@@ -604,11 +759,24 @@ def restore(resume_dir: Path | None, root: Path) -> None:
     note(f"restored earlier outputs from {resume_dir}")
 
 
+def parse_stages(text: str | None) -> set[str] | None:
+    """``"s4,s5"`` -> {"s4", "s5"}; empty -> None (all stages)."""
+    if not text or not text.strip():
+        return None
+    chosen = {s.strip().lower() for s in text.split(",") if s.strip()}
+    unknown = chosen - {spec.sid for spec in STAGES}
+    if unknown:
+        raise ValueError(f"unknown stages {sorted(unknown)}; known: {[spec.sid for spec in STAGES]}")
+    return chosen
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run the whole GPU pipeline.")
+    parser = argparse.ArgumentParser(description="Run the GPU pipeline.")
     parser.add_argument("--budget-hours", type=float, default=float(os.environ.get("HW4_BUDGET_HOURS", 10)))
     parser.add_argument("--out-dir", type=Path, default=out_dir())
     parser.add_argument("--resume-dir", type=Path, default=os.environ.get("HW4_RESUME_DIR") or None)
+    parser.add_argument("--stages", default=os.environ.get("HW4_STAGES", ""),
+                        help="comma separated stage ids (s0,s1,s3,s4,s5,s6,s2,s6b,s7); selected stages always rerun")
     args = parser.parse_args()
     root = args.out_dir
     root.mkdir(parents=True, exist_ok=True)
@@ -616,13 +784,12 @@ def main() -> None:
                         format="%(asctime)s %(name)s %(levelname)s: %(message)s")
     restore(args.resume_dir, root)
     ctx = Ctx(root=root, sizes=run_sizes(), smoke=is_smoke(), deadline=time.monotonic() + args.budget_hours * 3600,
-              gpus=int(os.environ.get("HW4_GPUS", "2")), summary={"stages": {}})
-    note(f"pipeline start: smoke={ctx.smoke} budget={args.budget_hours} h gpus={ctx.gpus} out={root}")
-    idx = 1 if ctx.smoke else 0
+              gpus=int(os.environ.get("HW4_GPUS", "2")), selected=parse_stages(args.stages), summary={"stages": {}})
+    note(f"pipeline start: smoke={ctx.smoke} budget={args.budget_hours} h gpus={ctx.gpus} "
+         f"stages={sorted(ctx.selected) if ctx.selected else 'all'} out={root}")
+    remove_old_torchao()
     for spec in STAGES:
-        run_stage(ctx, spec, S6_RESERVE_MIN[idx])
-    run_stage(ctx, StageSpec("s6_final", s6_final, (1, 1), (24 * 60, 24 * 60)), reserve_min=S7_CAP_MIN[idx])
-    run_stage(ctx, StageSpec("s7_upload", s7_upload, (1, 1), S7_CAP_MIN), reserve_min=0)
+        run_stage(ctx, spec)
     note(f"pipeline end: {ctx.remaining_min():.0f} min of budget left")
 
 

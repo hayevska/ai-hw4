@@ -54,11 +54,14 @@ except Exception as exc:
 
 
 PIPELINE_CONFIG_CELL = """SMOKE = "{smoke}"  # "1": small run of every stage; "0": full run
+STAGES = ""  # e.g. "s4,s5" to run only these stages (they always rerun); "" = all
 RESUME_DIR = ""  # optional: output folder of an earlier version (added as input) to continue from
-os.environ.update(SMOKE=SMOKE, HW4_OUT_DIR=OUT_DIR, HW4_BUDGET_HOURS="{hours}", HW4_RESUME_DIR=RESUME_DIR)
+os.environ.update(SMOKE=SMOKE, HW4_OUT_DIR=OUT_DIR, HW4_BUDGET_HOURS="{hours}", HW4_STAGES=STAGES,
+                  HW4_RESUME_DIR=RESUME_DIR)
 gpu_list = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout
 os.environ["HW4_GPUS"] = str(max(1, gpu_list.count("GPU ")))
-print("SMOKE", SMOKE, "| budget h", os.environ["HW4_BUDGET_HOURS"], "| gpus", os.environ["HW4_GPUS"])"""
+print("SMOKE", SMOKE, "| stages", STAGES or "all", "| budget h", os.environ["HW4_BUDGET_HOURS"],
+      "| gpus", os.environ["HW4_GPUS"])"""
 
 SUMMARY_CELL = """import json
 
