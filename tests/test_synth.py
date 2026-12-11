@@ -63,7 +63,7 @@ def recompute(skill: str, statement: str) -> Fraction:
 
 
 def test_every_skill_has_unique_problems():
-    assert set(PROBLEMS["skill"]) == set(GENERATORS) == set(SKILL_TITLES)
+    assert set(PROBLEMS["skill"]) == set(GENERATORS) <= set(SKILL_TITLES)
     assert (PROBLEMS.groupby("skill").size() == 200).all()
     assert PROBLEMS["statement"].is_unique and PROBLEMS["id"].is_unique
 

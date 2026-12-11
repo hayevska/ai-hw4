@@ -24,6 +24,11 @@ SC_TEMPERATURE = 0.7
 SC_TOP_P = 1.0
 SC_MIN_GAIN = 0.01  # test self-consistency only if it beats greedy on val by more than this
 
+# Round 2: targeted data for the weakest skills of sft_A (chosen from val per-skill accuracy).
+WEAK_SKILLS = ("D-MUL10", "F-MIXED", "N-ROUND")
+TARGETED_SEED = 1042  # targeted synthetic training problems
+HOLDOUT_SEED = 2042  # synthetic held-out eval problems (never trained on)
+
 
 def setup_logging() -> None:
     """Short single-line log records on stderr (the pipeline redirects them to files)."""
@@ -55,15 +60,22 @@ class RunSizes:
     sft_epochs: int
     sft_max_steps: int | None
     smoke_prompts: int
+    weak_samples: int  # round 2: teacher samples per weak-skill train problem
+    weak_keep: int  # round 2: distinct correct programs kept per weak-skill problem
+    targeted_per_skill: int  # round 2: targeted synthetic training problems per weak skill
+    holdout_per_skill: int  # round 2: synthetic held-out eval problems per weak skill
+    rationalize_samples: int  # round 2: answer-conditioned teacher samples per unsolved problem
 
 
 FULL = RunSizes(
     val_rows=None, train_rows=None, test_rows=None, synth_per_skill=200, sc_k=5, prompt_sc_k=3,
     teacher_samples=4, sft_epochs=2, sft_max_steps=None, smoke_prompts=10,
+    weak_samples=16, weak_keep=3, targeted_per_skill=600, holdout_per_skill=100, rationalize_samples=4,
 )
 SMOKE = RunSizes(
     val_rows=20, train_rows=30, test_rows=20, synth_per_skill=2, sc_k=2, prompt_sc_k=2,
     teacher_samples=2, sft_epochs=1, sft_max_steps=4, smoke_prompts=10,
+    weak_samples=2, weak_keep=3, targeted_per_skill=4, holdout_per_skill=3, rationalize_samples=2,
 )
 
 

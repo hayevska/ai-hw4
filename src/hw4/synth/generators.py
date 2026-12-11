@@ -35,6 +35,7 @@ SKILL_TITLES = {
     "U-LEN": "Одиниці довжини: від міліметра до кілометра",
     "U-MASS": "Одиниці маси: грам, кілограм, центнер, тонна",
     "U-TIME": "Одиниці часу: секунда, хвилина, година, доба",
+    "F-MIXED": "Неправильний дріб і мішане число",
 }
 
 
@@ -214,6 +215,97 @@ def _unit_generator(table: dict[str, tuple[int, str, str]], kind: str) -> Genera
 
     return generate
 
+
+# ---------------------------------------------------------------- round 2: targeted generators
+# More wordings and place values for the weakest skills; the first wording of each list is the
+# one used in train.csv and gets the largest weight.
+
+
+def _pick(rng: random.Random, weighted: list[tuple[str, int]]) -> str:
+    return rng.choices([w for w, _ in weighted], weights=[n for _, n in weighted])[0]
+
+
+_ROUND_PLACES_WIDE = {"десятків": 10, "сотень": 100, "тисяч": 1000, "десятків тисяч": 10_000, "сотень тисяч": 100_000}
+_ROUND_PLACE_WEIGHTS = [("десятків", 3), ("сотень", 3), ("тисяч", 3), ("десятків тисяч", 1), ("сотень тисяч", 1)]
+_ROUND_WORDINGS = [("Округли число {n} до {p}.", 6), ("Заокругли число {n} до {p}.", 1),
+                   ("Округли число {n} до розряду {p}.", 1)]
+_HALF_SHARE = 0.25  # the digit after the rounding place is exactly 5 (rounds up)
+_CARRY_SHARE = 0.15  # rounding up carries into the higher places (e.g. 9 960 -> 10 000)
+
+
+def _round_number(rng: random.Random, place: int) -> int:
+    digits = rng.randint(max(3, len(str(place))), 6)
+    number = rng.randint(10 ** (digits - 1), 10**digits - 1)
+    below = place // 10
+    roll = rng.random()
+    if roll < _HALF_SHARE:
+        number = number - number % place + 5 * below + rng.randrange(below)
+    elif roll < _HALF_SHARE + _CARRY_SHARE:
+        number = number - number % (place * 10) + 9 * place + rng.randint(place // 2, place - 1)
+    return number
+
+
+def n_round_varied(rng: random.Random) -> Problem:
+    name = _pick(rng, _ROUND_PLACE_WEIGHTS)
+    place = _ROUND_PLACES_WIDE[name]
+    number = _round_number(rng, place)
+    rounded = (number + place // 2) // place * place
+    return _pick(rng, _ROUND_WORDINGS).format(n=number, p=name), format_value(rounded)
+
+
+_MUL10_KINDS = [("dec_mul", 3), ("dec_div", 3), ("int_div", 3), ("int_mul", 1)]
+_MUL10_WORDINGS = [("Обчисли: {a} {op} {f}", 6), ("Знайди значення виразу: {a} {op} {f}", 1)]
+
+
+def d_mul10_varied(rng: random.Random) -> Problem:
+    """Decimal or whole number times / divided by 10, 100, 1000.
+
+    Convention of train.csv: a whole number divided by 10, 100 or 1000 gives a reduced
+    fraction (integer if it divides); a decimal operand gives a decimal.
+    """
+    factor = rng.choice([10, 100, 1000])
+    kind = _pick(rng, _MUL10_KINDS)
+    if kind.startswith("int"):
+        number = rng.randint(11, 9999)
+        value = Fraction(number, factor) if kind == "int_div" else Fraction(number * factor)
+        text, answer = str(number), format_value(value, prefer_fraction=True)
+    else:
+        decimal = _decimal(rng, 0, 1000, rng.randint(1, 3))
+        value = decimal * factor if kind.endswith("mul") else decimal / factor
+        text, answer = decimal_text(decimal), format_value(value)
+    op = "×" if kind.endswith("mul") else ":"
+    return _pick(rng, _MUL10_WORDINGS).format(a=text, op=op, f=factor), answer
+
+
+_MIXED_QUESTIONS = [("whole", 4), ("fraction", 4), ("improper", 2)]
+_WHOLE_WORDINGS = [("Виділи цілу частину неправильного дробу {a}/{b}.", 3),
+                   ("Запиши неправильний дріб {a}/{b} мішаним числом. Яка в нього ціла частина?", 1),
+                   ("Яка ціла частина неправильного дробу {a}/{b}?", 1)]
+_FRACTION_WORDINGS = [("Запиши неправильний дріб {a}/{b} мішаним числом. Яка в нього дробова частина?", 3),
+                      ("Виділи цілу частину неправильного дробу {a}/{b}. Яка дробова частина залишиться?", 1)]
+
+
+def f_mixed(rng: random.Random) -> Problem:
+    """Improper fraction a/b (in lowest terms) and the mixed number w r/b with a = w*b + r."""
+    den = rng.randint(2, 12)
+    rem = rng.choice([r for r in range(1, den) if math.gcd(r, den) == 1])
+    whole = rng.randint(1, 12)
+    num = whole * den + rem
+    question = _pick(rng, _MIXED_QUESTIONS)
+    if question == "whole":
+        return _pick(rng, _WHOLE_WORDINGS).format(a=num, b=den), format_value(whole)
+    if question == "fraction":
+        statement = _pick(rng, _FRACTION_WORDINGS).format(a=num, b=den)
+        return statement, format_value(Fraction(rem, den), prefer_fraction=True)
+    statement = f"Запиши мішане число {whole} {rem}/{den} у вигляді неправильного дробу."
+    return statement, format_value(Fraction(num, den), prefer_fraction=True)
+
+
+TARGETED_GENERATORS: dict[str, Generator] = {
+    "D-MUL10": d_mul10_varied,
+    "F-MIXED": f_mixed,
+    "N-ROUND": n_round_varied,
+}
 
 GENERATORS: dict[str, Generator] = {
     "N-ADD-MULTI": n_add_multi,
