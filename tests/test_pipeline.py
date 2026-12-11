@@ -159,3 +159,13 @@ def test_s6_runs_test_sc_only_for_a_clear_val_gain(tmp_path, monkeypatch, sc_acc
     assert produced == (["sft_A__sft", "sft_A__sc_sft"] if runs_sc else ["sft_A__sft"])
     assert info["sc"] == ("sft_A__sc_sft" if runs_sc else "copy of submission_single.csv")
     assert (tmp_path / "submission_sc.csv").exists()
+
+
+def test_upload_tag_prefers_the_submitted_adapter(tmp_path, monkeypatch):
+    accs = {"sft_A__sft": 0.98, "sft_B__sft": 0.96, "sft_B__sc_sft": 0.99}
+    monkeypatch.setattr(pipeline, "runtime_for", lambda ctx, tag: {"model": "gemma", "adapter": "x"})
+    ctx = _ctx(tmp_path)
+    assert pipeline.upload_tag(ctx, accs) == "sft_A"  # best greedy run when no s6 manifest exists
+    (tmp_path / "s6b_refresh").mkdir()
+    (tmp_path / "s6b_refresh" / "stage_manifest.json").write_text(json.dumps({"info": {"single": "sft_B__sft"}}))
+    assert pipeline.upload_tag(ctx, accs) == "sft_B"

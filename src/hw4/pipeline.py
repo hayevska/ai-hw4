@@ -15,7 +15,7 @@ marked done is skipped on rerun unless it is selected explicitly):
                 by more than SC_MIN_GAIN (always writes both files)
   s2_prompting  extra prompting strategies (fewshot, plan) on val; self-consistency only for the best config
   s6b_refresh   s6 again, in case s2 found a better config (reuses existing test predictions)
-  s7_upload     best adapter to the HF Hub (optional)
+  s7_upload     adapter behind submission_single.csv to the HF Hub (optional)
 Selection always uses val accuracy, never test.
 
 Usage: python -m hw4.pipeline [--budget-hours 10] [--stages s4,s5]   (SMOKE=1 for the small run)
@@ -667,18 +667,28 @@ def single_candidates(accs: dict[str, float], runnable: Callable[[str], bool], d
     return [*chain, default]
 
 
+def upload_tag(ctx: Ctx, accs: dict[str, float]) -> str | None:
+    """The SFT run behind submission_single.csv; otherwise the SFT run with the best greedy val accuracy."""
+    for stage in ("s6b_refresh", "s6_final"):
+        single = load_json(ctx.path(stage, "stage_manifest.json")).get("info", {}).get("single")
+        if isinstance(single, str) and tag_of(single).startswith("sft_") and runtime_for(ctx, tag_of(single)):
+            return tag_of(single)
+    best = pick_best(accs, lambda n: strategy_of(n) == "sft" and runtime_for(ctx, tag_of(n)) is not None)
+    return tag_of(best) if best else None
+
+
 def s7_upload(ctx: Ctx) -> dict:
     accs = val_accuracies(ctx)
-    best = pick_best(accs, lambda n: tag_of(n).startswith("sft_") and runtime_for(ctx, tag_of(n)) is not None)
-    if best is None:
+    tag = upload_tag(ctx, accs)
+    if tag is None:
         return {"status": "skipped: no SFT run"}
-    tag = tag_of(best)
     rt = runtime_for(ctx, tag)
     adapter_dir = Path(rt["adapter"]).parent
     args = ["hw4.hf_upload", "--adapter", rt["adapter"], "--meta", str(adapter_dir / "train_meta.json"),
-            "--base", rt["model"], "--val-acc", str(accs[best]), "--card-out", str(ctx.path("results", "model_card.md"))]
-    if tag == "sft_B":
-        args.append("--synthetic")
+            "--base", rt["model"], "--card-out", str(ctx.path("results", "model_card.md"))]
+    for flag, strategy in (("--val-acc", "sft"), ("--val-acc-sc", "sc_sft")):
+        if f"{tag}__{strategy}" in accs:
+            args += [flag, str(accs[f"{tag}__{strategy}"])]
     rc = run_job(ctx, "s7_upload", args, gpu=None)
     return {"adapter": tag, "rc": rc, "log": _tail(ctx.path("logs", "s7_upload.log"), 1)}
 
