@@ -83,8 +83,9 @@ Add `--card-only` to write the card without uploading.
 ## Round 2 (targeted data for N-ROUND, D-MUL10, F-MIXED)
 
 Stages r1..r5 continue from the full round-1 output; `submission_single.csv` and sft_A are never
-changed. Run C goes to test only if the fixed rule in `src/hw4/round2.py` accepts it (val >= 0.980,
-no skill loses val rows vs sft_A, weak-skill val rows improve, or stay equal with a synthetic held-out gain).
+changed. Run C goes to test only if the fixed rule in `src/hw4/round2.py` accepts it: at most 1 correct val
+row fewer than sft_A overall (>= 293/300), at least +2 correct rows on the 31 weak-skill val rows, and no
+single skill loses more than 1 row. The synthetic held-out result is reported but not part of the rule.
 
 | order | notebook | config cell (already set) | time on 2x T4 |
 |-------|----------|---------------------------|---------------|

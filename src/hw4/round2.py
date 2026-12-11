@@ -5,9 +5,10 @@ programs per problem) + answer-conditioned (rationalized) samples for unsolved r
 + targeted synthetic problems of the weak skills (teacher and rationalized samples).
 
 Acceptance rule (fixed before the run, applied automatically): C goes to test only if
-  1. val accuracy of C >= 0.980,
-  2. no skill has fewer correct val rows under C than under sft_A,
-  3. the weak-skill val rows improve, or stay equal while the synthetic held-out accuracy improves.
+  1. C has at most 1 correct val row fewer than sft_A overall (with sft_A at 294/300: >= 293/300 = 0.9767),
+  2. the weak-skill val rows gain at least 2 correct rows over sft_A,
+  3. no single skill loses more than 1 correct val row.
+The synthetic held-out set is reported (weaker evidence) but not part of the rule.
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from fractions import Fraction
 from pathlib import Path
 
 import pandas as pd
@@ -24,7 +24,9 @@ from hw4.analysis import mcnemar_exact_p, paired_counts, wilson
 from hw4.config import WEAK_SKILLS
 from hw4.teacher import program_key
 
-MIN_VAL_ACC = Fraction(98, 100)
+MAX_TOTAL_LOSS = 1  # correct val rows C may lose overall vs sft_A
+MIN_WEAK_GAIN = 2  # correct weak-skill val rows C must gain vs sft_A
+MAX_SKILL_LOSS = 1  # correct val rows C may lose in any single skill
 PARTS = ("real", "real_weak", "rational_real", "targeted", "rational_targeted")
 
 
@@ -123,23 +125,24 @@ def decide(val_a: pd.DataFrame, val_c: pd.DataFrame, synth_a: pd.DataFrame | Non
     val_a = val_a[val_a["id"].isin(set(val_c["id"]))]
     skills = per_skill_counts(val_a, val_c)
     weak_a, weak_c = val_a[val_a["skill"].isin(weak)], val_c[val_c["skill"].isin(weak)]
-    synth = None
-    if synth_a is not None and synth_c is not None and len(synth_c):
+    has_synth = synth_a is not None and synth_c is not None and len(synth_c) > 0
+    if has_synth:
         synth_a = synth_a[synth_a["id"].isin(set(synth_c["id"]))]
-        synth = (Fraction(int(synth_a["correct"].sum()), len(synth_a)),
-                 Fraction(int(synth_c["correct"].sum()), len(synth_c)))
+    total_gain = int(val_c["correct"].sum()) - int(val_a["correct"].sum())
     weak_gain = int(weak_c["correct"].sum()) - int(weak_a["correct"].sum())
     checks = {
-        "val_acc_C_at_least_0.980": len(val_c) > 0 and Fraction(int(val_c["correct"].sum()), len(val_c)) >= MIN_VAL_ACC,
-        "no_skill_loses_rows": bool((skills["c_minus_a"] >= 0).all()),
-        "weak_rows_improve_or_equal_with_synthetic_gain": weak_gain > 0 or (
-            weak_gain == 0 and synth is not None and synth[1] > synth[0]),
+        "val_correct_C_at_least_A_minus_1": len(val_c) > 0 and total_gain >= -MAX_TOTAL_LOSS,
+        "weak_rows_gain_at_least_2": weak_gain >= MIN_WEAK_GAIN,
+        "no_skill_loses_more_than_1_row": bool((skills["c_minus_a"] >= -MAX_SKILL_LOSS).all()),
     }
     facts = {
+        "rule": {"max_total_loss": MAX_TOTAL_LOSS, "min_weak_gain": MIN_WEAK_GAIN, "max_skill_loss": MAX_SKILL_LOSS},
+        "val_gain_rows": total_gain,
+        "weak_gain_rows": weak_gain,
         "val": {"A": _accuracy(val_a), "C": _accuracy(val_c), "paired": _paired(val_a, val_c)},
         "weak_val": {"skills": sorted(weak), "A": _accuracy(weak_a), "C": _accuracy(weak_c),
                      "paired": _paired(weak_a, weak_c)},
-        "synthetic_holdout": None if synth is None else {
+        "synthetic_holdout": None if not has_synth else {
             "note": "weaker evidence than val: our own generators, not the competition distribution",
             "A": _accuracy(synth_a), "C": _accuracy(synth_c), "paired": _paired(synth_a, synth_c)},
         "per_skill_val": skills.to_dict("records"),

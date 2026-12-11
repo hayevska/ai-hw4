@@ -42,47 +42,56 @@ def test_per_skill_counts():
     assert table.loc["X", "c_minus_a"] == 1 and table.loc["Y", "c_minus_a"] == -1
 
 
-def _val(weak_a_right, weak_c_right, other_c_right=True, n_other=98):
-    """2 weak rows + n_other other rows; A gets the weak rows given, C likewise."""
-    other_a = [(f"o{i}", "AVG", True) for i in range(n_other)]
-    other_c = [(f"o{i}", "AVG", other_c_right or i > 0) for i in range(n_other)]
-    weak = [("w1", "N-ROUND"), ("w2", "N-ROUND")]
-    a = _frame(other_a + [(i, s, k < weak_a_right) for k, (i, s) in enumerate(weak)])
-    c = _frame(other_c + [(i, s, k < weak_c_right) for k, (i, s) in enumerate(weak)])
-    return a, c
+def _val(a_wrong: dict, c_wrong: dict, n_per_skill=10):
+    """Rows for skills AVG, N-ROUND, D-MUL10 (n each); ``*_wrong`` = wrong rows per skill."""
+    rows_a, rows_c = [], []
+    for skill in ("AVG", "N-ROUND", "D-MUL10"):
+        for i in range(n_per_skill):
+            rows_a.append((f"{skill}{i}", skill, i >= a_wrong.get(skill, 0)))
+            rows_c.append((f"{skill}{i}", skill, i >= c_wrong.get(skill, 0)))
+    return _frame(rows_a), _frame(rows_c)
 
 
-def _synth(a_right, c_right, n=4):
-    return (_frame([(f"h{i}", "N-ROUND", i < a_right) for i in range(n)]),
-            _frame([(f"h{i}", "N-ROUND", i < c_right) for i in range(n)]))
-
-
-def test_accepts_weak_gain():
-    a, c = _val(weak_a_right=1, weak_c_right=2)
-    decision = decide(a, c, *_synth(2, 2))
+def test_accepts_weak_gain_of_two_with_one_row_lost_elsewhere():
+    a, c = _val({"N-ROUND": 3, "D-MUL10": 1}, {"N-ROUND": 1, "D-MUL10": 0, "AVG": 1})
+    decision = decide(a, c, None, None)
     assert decision.accepted and all(decision.checks.values())
-    assert decision.facts["val"]["paired"]["only_C_right"] == 1
+    assert decision.facts["weak_gain_rows"] == 3 and decision.facts["val_gain_rows"] == 2
 
 
-def test_rejects_low_val_accuracy():
-    a, c = _val(weak_a_right=0, weak_c_right=1, n_other=10)  # C: 11/12 < 0.98
-    assert not decide(a, c, *_synth(2, 2)).checks["val_acc_C_at_least_0.980"]
+def test_rejects_weak_gain_of_one():
+    a, c = _val({"N-ROUND": 2}, {"N-ROUND": 1})
+    decision = decide(a, c, None, None)
+    assert not decision.accepted and not decision.checks["weak_rows_gain_at_least_2"]
 
 
-def test_rejects_a_skill_that_loses_rows():
-    a, c = _val(weak_a_right=1, weak_c_right=2, other_c_right=False)
-    decision = decide(a, c, *_synth(2, 2))
-    assert not decision.accepted and not decision.checks["no_skill_loses_rows"]
+def test_rejects_a_skill_that_loses_two_rows():
+    a, c = _val({"N-ROUND": 3, "D-MUL10": 2}, {"N-ROUND": 0, "D-MUL10": 0, "AVG": 2})
+    decision = decide(a, c, None, None)
+    assert decision.checks["weak_rows_gain_at_least_2"]
+    assert not decision.checks["no_skill_loses_more_than_1_row"] and not decision.accepted
 
 
-def test_equal_weak_rows_need_a_synthetic_gain():
-    a, c = _val(weak_a_right=2, weak_c_right=2)
-    assert decide(a, c, *_synth(2, 3)).accepted
-    assert not decide(a, c, *_synth(3, 3)).accepted
-    assert not decide(a, c, None, None).accepted
+def test_rejects_two_rows_lost_overall():
+    # weak skill +2, four other skills -1 each: no skill loses more than 1, but C is 2 rows behind overall
+    skills = ["N-ROUND", "AVG", "G-VOL", "U-LEN", "WORD-1"]
+    a = _frame([(f"{s}{i}", s, not (s == "N-ROUND" and i < 2)) for s in skills for i in range(10)])
+    c = _frame([(f"{s}{i}", s, not (s != "N-ROUND" and i < 1)) for s in skills for i in range(10)])
+    decision = decide(a, c, None, None)
+    assert decision.checks["weak_rows_gain_at_least_2"] and decision.checks["no_skill_loses_more_than_1_row"]
+    assert decision.facts["val_gain_rows"] == -2
+    assert not decision.checks["val_correct_C_at_least_A_minus_1"] and not decision.accepted
+
+
+def test_synthetic_holdout_is_reported_but_not_decisive():
+    a, c = _val({"N-ROUND": 2}, {"N-ROUND": 0})
+    synth_a = _frame([(f"h{i}", "N-ROUND", True) for i in range(4)])
+    synth_c = _frame([(f"h{i}", "N-ROUND", i > 0) for i in range(4)])
+    decision = decide(a, c, synth_a, synth_c)
+    assert decision.accepted and decision.facts["synthetic_holdout"]["C"]["correct"] == 3
 
 
 def test_compares_a_on_the_rows_of_c_only():
-    a, c = _val(weak_a_right=1, weak_c_right=2)
+    a, c = _val({"N-ROUND": 2}, {"N-ROUND": 0})
     a_extra = pd.concat([a, _frame([("x", "AVG", False)])])
-    assert decide(a_extra, c, *_synth(2, 2)).facts["val"]["A"]["n"] == len(c)
+    assert decide(a_extra, c, None, None).facts["val"]["A"]["n"] == len(c)
