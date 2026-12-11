@@ -1,0 +1,3 @@
+decoding,acc_A_minus_B,ci95_lo,ci95_hi,both_right,only_A_right,only_B_right,both_wrong,mcnemar_exact_p
+greedy,0.0133,-0.009,0.0383,287,7,3,3,0.3438
+self-consistency,-0.0067,-0.0277,0.0122,291,2,4,3,0.6875

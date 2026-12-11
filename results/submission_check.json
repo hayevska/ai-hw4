@@ -1,0 +1,43 @@
+{
+  "train_answer_shares": {
+    "int": 0.8952,
+    "decimal": 0.0891,
+    "fraction": 0.0157,
+    "other": 0.0
+  },
+  "submission_single": {
+    "rows": 3561,
+    "unique_ids": 3561,
+    "problems": [],
+    "answer_shares": {
+      "int": 0.8969,
+      "decimal": 0.0913,
+      "fraction": 0.0118,
+      "other": 0.0
+    },
+    "answer_zero": 4,
+    "answer_empty": 0,
+    "flags": [],
+    "raw_prediction_empty": 2,
+    "raw_source": "sft_A__sft__test.csv"
+  },
+  "submission_sc": {
+    "rows": 3561,
+    "unique_ids": 3561,
+    "problems": [],
+    "answer_shares": {
+      "int": 0.8969,
+      "decimal": 0.0913,
+      "fraction": 0.0118,
+      "other": 0.0
+    },
+    "answer_zero": 4,
+    "answer_empty": 0,
+    "flags": [],
+    "raw_prediction_empty": 2,
+    "raw_source": "sft_A__sft__test.csv"
+  },
+  "train_answer_zero": 0,
+  "test_rows": 3561,
+  "files_identical": true
+}

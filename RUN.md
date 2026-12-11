@@ -25,7 +25,7 @@ Notebook settings: Accelerator **GPU T4 x2**, Internet **on**, Add Input → com
 |-------|----------|--------------|------|
 | 1 | `notebooks/00_env_check.ipynb` | GPU, package versions, unit tests | 3 min |
 | 2 | `notebooks/10_pipeline_smoke.ipynb` | every stage on tiny subsets (SMOKE=1) | ~30-35 min |
-| 3 | `notebooks/10_overnight_pipeline.ipynb` | full run, 10 h budget | ~2.5 h if float16res passes S0, ~7 h in bf16; capped at 10 h |
+| 3 | `notebooks/10_overnight_pipeline.ipynb` | full run, 10 h budget | 4.3 h on 2026-12-11 with float16res (S1 hit its 75 min cap); ~7 h in bf16; capped at 10 h |
 
 Run 2 and 3 with **Save Version → Save & Run All (Commit)**. When the version finishes, open it →
 **Output** and download the files listed below.
@@ -43,14 +43,14 @@ an earlier smoke run (it provides the teacher data) and `STAGES="s0,s4,s5"` (~10
 | id | stage | content | outputs in /kaggle/working |
 |----|-------|---------|----------------------------|
 | s0 | s0_smoke | precision per model: hf:float16res > hf:bfloat16; vLLM venv + check for the teacher | `s0_smoke/backends.json`, `s0_smoke/*.json` |
-| s1 | s1_fallback | cot, direct, pot on val for both models (course minimum, per-skill accuracy); the best one on test (default: mamay cot) | `submission_fallback.csv` |
+| s1 | s1_fallback | cot, direct, pot on val for both models (course minimum, per-skill accuracy); the best one on test (default: mamay cot); fails if the test run does not finish within the 75 min cap (happened for gemma cot on 2026-12-11) | `submission_fallback.csv` |
 | s3 | s3_teacher | Qwen3-4B (no thinking) solutions, rejection sampling | `s3_teacher/teacher_{real,synth}.jsonl`, `*_passrate.csv`, `synth.csv` |
 | s4 | s4_sft | LoRA A (real) and B (real + synthetic) on the better base model | `adapters/sft_{A,B}/{epoch*,final}/`, `train_meta.json` |
 | s5 | s5_eval_sft | A and B on val, greedy and self-consistency (k=5) | `results/sft_*_metrics.json` |
 | s6 | s6_final | best single-pass config (by val) on test; its self-consistency variant on test only if it beats it on val by more than `SC_MIN_GAIN` (1 point), else a copy; always writes both files | `submission_single.csv`, `submission_sc.csv` |
 | s2 | s2_prompting | fewshot, plan for both models; self-consistency (k=3) + cot_pot only for the best of cot/pot; skipped if time is short | `results/<model>__<strategy>_*` |
 | s6b | s6b_refresh | s6 again in case s2 found a better config | same files as s6 |
-| s7 | s7_upload | best adapter to the HF Hub (private repo) | `results/model_card.md` |
+| s7 | s7_upload | adapter behind `submission_single.csv` (else best greedy SFT run) to the HF Hub (private repo) | `results/model_card.md` |
 
 All val runs write `preds/<tag>__<strategy>__val.csv`, `results/<tag>__<strategy>_{metrics.json,per_skill.csv,errors.csv}`.
 Always written: `results/summary.json` (val accuracy of every run, chosen configs, stage timings,
@@ -58,3 +58,24 @@ failures, throughput), `results/gen_stats.jsonl` (tokens/s, batch sizes, output 
 `results/experiment_log.csv`, `pipeline.log`, `logs/<job>.log`, `<stage>/stage_manifest.json`.
 
 Check a submission locally: `PYTHONPATH=src .venv/bin/python -m hw4.make_submission --check submission_single.csv`.
+
+## After a run (local, CPU)
+
+Download the notebook output into `kaggle_out/` (older outputs: rename to `kaggle_out_old_<time>/`), then:
+
+```bash
+PYTHONPATH=src .venv/bin/python -m hw4.make_submission --check kaggle_out/submission_single.csv
+PYTHONPATH=src .venv/bin/python -m hw4.make_submission --check kaggle_out/submission_sc.csv
+PYTHONPATH=src .venv/bin/python scripts/make_report_assets.py --run-dir kaggle_out   # tables in results/, PNGs in results/figures/
+```
+
+Re-upload an adapter with its card (needs `huggingface_hub` and a write `HF_TOKEN` in the environment;
+the repo stays private until you switch it to public on the Hub):
+
+```bash
+PYTHONPATH=src .venv/bin/python -m hw4.hf_upload --adapter kaggle_out/adapters/sft_A/final \
+    --meta kaggle_out/adapters/sft_A/train_meta.json --base gemma --val-acc 0.98 --val-acc-sc 0.9767 \
+    --teacher-dir kaggle_out/s3_teacher --card-out results/model_card_sft_A.md
+```
+
+Add `--card-only` to write the card without uploading.
