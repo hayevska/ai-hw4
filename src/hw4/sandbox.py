@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 from hw4.answer import canonicalize
 
@@ -108,10 +109,24 @@ def extract_program(text: str) -> str | None:
     return blocks[-1].strip() if blocks else None
 
 
-def run_program(code: str, timeout: float = TIMEOUT_S) -> str | None:
-    """Execute ``code`` and return the canonical form of its last printed line."""
-    if not code or check_program(code) is not None:
-        return None
+@dataclass(frozen=True)
+class Execution:
+    """Outcome of one program run.
+
+    status: ``ok`` (exit 0), ``no_program``, ``rejected`` (static check),
+    ``timeout`` or ``crashed`` (non-zero exit, e.g. an exception or a resource limit).
+    """
+
+    status: str
+    answer: str | None = None
+
+
+def execute(code: str | None, timeout: float = TIMEOUT_S) -> Execution:
+    """Execute ``code``; the answer is the canonical form of its last printed line."""
+    if not code:
+        return Execution("no_program")
+    if check_program(code) is not None:
+        return Execution("rejected")
     with tempfile.TemporaryDirectory() as workdir:
         try:
             proc = subprocess.run(
@@ -124,11 +139,16 @@ def run_program(code: str, timeout: float = TIMEOUT_S) -> str | None:
                 env={},
             )
         except subprocess.TimeoutExpired:
-            return None
+            return Execution("timeout")
     if proc.returncode != 0:
-        return None
+        return Execution("crashed")
     lines = [line for line in proc.stdout[:MAX_OUTPUT_CHARS].splitlines() if line.strip()]
-    return canonicalize(lines[-1]) if lines else None
+    return Execution("ok", canonicalize(lines[-1]) if lines else None)
+
+
+def run_program(code: str, timeout: float = TIMEOUT_S) -> str | None:
+    """Execute ``code`` and return the canonical form of its last printed line."""
+    return execute(code, timeout).answer
 
 
 def run_many(codes: list[str | None], workers: int = 4, timeout: float = TIMEOUT_S) -> list[str | None]:
