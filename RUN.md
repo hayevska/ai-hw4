@@ -79,3 +79,32 @@ PYTHONPATH=src .venv/bin/python -m hw4.hf_upload --adapter kaggle_out/adapters/s
 ```
 
 Add `--card-only` to write the card without uploading.
+
+## Round 2 (targeted data for N-ROUND, D-MUL10, F-MIXED)
+
+Stages r1..r5 continue from the full round-1 output; `submission_single.csv` and sft_A are never
+changed. Run C goes to test only if the fixed rule in `src/hw4/round2.py` accepts it (val >= 0.980,
+no skill loses val rows vs sft_A, weak-skill val rows improve, or stay equal with a synthetic held-out gain).
+
+| order | notebook | config cell (already set) | time on 2x T4 |
+|-------|----------|---------------------------|---------------|
+| 1 | `notebooks/20_round2_smoke.ipynb` | `SMOKE="1"`, `STAGES="s0,r1,r2,r3,r4,r5"`, `RESUME_DIR="/kaggle/input"`, budget 1 h | ~15-20 min |
+| 2 | `notebooks/20_round2.ipynb` | `SMOKE="0"`, `STAGES="s0,r1,r2,r3,r4,r5"`, `RESUME_DIR="/kaggle/input"`, budget 4 h | ~2 h |
+
+Both: same Kaggle settings as above, plus Add Input → *Notebook Output* of the full
+`10_overnight_pipeline` version (attach only that one output: `RESUME_DIR` is searched up to 3 folders deep
+for `results/summary.json`, the first match is restored). In SMOKE mode r5 runs on 20 test rows even if C is
+rejected (to check the code path); in the full run it runs only if C is accepted.
+
+| stage | content | outputs | est. full |
+|-------|---------|---------|-----------|
+| s0 | vLLM venv for the teacher (model checks are reused from round 1) | `s0_smoke/backends.json` | 2 min |
+| r1 | 600 targeted problems per weak skill (seed 1042) + 100 held-out per skill (seed 2042, disjoint by skill and numbers); teacher x16 on weak-skill train problems (keep up to 3 distinct programs) on GPU 0, teacher x2 on targeted problems on GPU 1 | `r1_teacher/{targeted,synth_eval}.csv`, `teacher_{weak_real,targeted}*` | 15-20 min |
+| r2 | answer-conditioned teacher samples for real problems unsolved in s3 and r1 (all skills) and for unsolved targeted problems; programs that write the given answer are rejected | `r2_rational/teacher_rational_{real,targeted}*` | 10-15 min |
+| r3 | run C: round-1 real data with the weak skills merged (r1 + s3, distinct programs) + r2 + targeted; sft_A settings | `r3_sft_c/{train_C.jsonl,data_counts.csv}`, `adapters/sft_C/` | 55-65 min |
+| r4 | C greedy on val; A and C greedy on the held-out set; acceptance rule | `r4_eval_c/{round2_report.json,per_skill_*.csv}` | 8 min |
+| r5 | if accepted: C greedy on test | `submission_round2.csv` | 12 min |
+
+Download `r1_teacher/`, `r2_rational/`, `r3_sft_c/`, `r4_eval_c/`, `submission_round2.csv` (if any),
+`results/`, `logs/`, `pipeline.log` into a new `kaggle_out/` (move the round-1 folder to `kaggle_out_round1/` first)
+and check: `PYTHONPATH=src .venv/bin/python -m hw4.make_submission --check kaggle_out/submission_round2.csv`.

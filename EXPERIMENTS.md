@@ -91,3 +91,24 @@ sft_A greedy wrong rows: 6 (N-ROUND 3, D-MUL10 2, F-MIXED 1); types: wrong_value
 - `submission_single.csv` = `submission_sc.csv`: 3561 rows, check OK; answers int 89.7%, decimal 9.1%,
   fraction 1.2% (train: 89.5 / 8.9 / 1.6); 4 answers `0`, of which 2 are fallbacks for empty predictions.
 - Kaggle test scores: not recorded here.
+
+## Round 2 diagnosis (from the 2026-12-11 outputs, train minus val only)
+
+Weak-skill train problems with no kept teacher sample in `s3_teacher/teacher_real.jsonl`, by statement pattern:
+
+| skill | pattern | gold format | problems | with kept sample |
+|---|---|---|---|---|
+| N-ROUND | Округли число N до десятків. | int | 12 | 0 |
+| N-ROUND | Округли число N до сотень. | int | 20 | 11 |
+| N-ROUND | Округли число N до тисяч. | int | 16 | 11 |
+| D-MUL10 | Обчисли: <whole number> : 10/100/1000 | fraction | 6 | 0 |
+| D-MUL10 | Обчисли: <decimal> : 10/100/1000 | decimal | 15 | 15 |
+| D-MUL10 | Обчисли: <decimal> × 10/100/1000 | decimal or int | 27 | 27 |
+| F-MIXED | Виділи цілу частину неправильного дробу a/b. | int | 14 | 0 |
+| F-MIXED | Запиши неправильний дріб a/b мішаним числом. Яка в нього дробова частина? | fraction | 13 | 13 |
+
+Totals: N-ROUND 26/48 (54%) without a kept sample, D-MUL10 6/48 (12%), F-MIXED 14/27 (52%); all skills 64/1226.
+D-MUL10 in train minus val: whole-number dividend with `:` -> fraction answer in 6/6 rows; decimal dividend -> decimal in 15/15.
+Round-1 synthetic teacher pass (teacher_synth.jsonl): N-ROUND tens 10/68, hundreds 19/66, thousands 39/66;
+D-MUL10 whole-number division 4/67, decimal division 68/68, decimal multiplication 65/65.
+Merging the round-1 weak-skill samples by distinct program: 146 samples -> 95.

@@ -54,14 +54,29 @@ except Exception as exc:
 
 
 PIPELINE_CONFIG_CELL = """SMOKE = "{smoke}"  # "1": small run of every stage; "0": full run
-STAGES = ""  # e.g. "s4,s5" to run only these stages (they always rerun); "" = all
-RESUME_DIR = ""  # optional: output folder of an earlier version (added as input) to continue from
+STAGES = "{stages}"  # e.g. "s4,s5" to run only these stages (they always rerun); "" = all
+RESUME_DIR = "{resume}"  # earlier run output added as input (searched up to 3 folders deep); "" = none
 os.environ.update(SMOKE=SMOKE, HW4_OUT_DIR=OUT_DIR, HW4_BUDGET_HOURS="{hours}", HW4_STAGES=STAGES,
                   HW4_RESUME_DIR=RESUME_DIR)
 gpu_list = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout
 os.environ["HW4_GPUS"] = str(max(1, gpu_list.count("GPU ")))
 print("SMOKE", SMOKE, "| stages", STAGES or "all", "| budget h", os.environ["HW4_BUDGET_HOURS"],
-      "| gpus", os.environ["HW4_GPUS"])"""
+      "| gpus", os.environ["HW4_GPUS"], "| resume", RESUME_DIR or "-")"""
+
+ROUND2_SUMMARY_CELL = """for name in ("r1_teacher", "r2_rational", "r3_sft_c", "r4_eval_c", "r5_round2"):
+    record = summary["stages"].get(name, {})
+    print(name, record.get("status"), record.get("minutes"), record.get("error", ""))
+report = f"{OUT_DIR}/r4_eval_c/round2_report.json"
+if os.path.exists(report):
+    decision = json.load(open(report))
+    print("accepted:", decision["accepted"], decision["checks"])
+    for key in ("val", "weak_val", "synthetic_holdout"):
+        part = decision.get(key) or {}
+        print(key, "A", (part.get("A") or {}).get("accuracy"), "C", (part.get("C") or {}).get("accuracy"),
+              part.get("paired"))
+print("submission_round2.csv:", os.path.exists(f"{OUT_DIR}/submission_round2.csv"))"""
+
+ROUND2_STAGES = "s0,r1,r2,r3,r4,r5"
 
 SUMMARY_CELL = """import json
 
@@ -104,7 +119,8 @@ NOTEBOOKS = [
             name=name,
             title=title,
             description=description,
-            run=[PIPELINE_CONFIG_CELL.format(smoke=smoke, hours=hours), "!{sys.executable} -m hw4.pipeline", SUMMARY_CELL],
+            run=[PIPELINE_CONFIG_CELL.format(smoke=smoke, hours=hours, stages="", resume=""),
+                 "!{sys.executable} -m hw4.pipeline", SUMMARY_CELL],
         )
         for name, title, smoke, hours, description in (
             ("10_pipeline_smoke", "10 Pipeline - SMOKE run", "1", "1",
@@ -113,6 +129,24 @@ NOTEBOOKS = [
             ("10_overnight_pipeline", "10 Overnight pipeline", "0", "10",
              "Full run of stages S0..S7 with a 10 h budget and per-stage time caps. "
              "Use *Save Version -> Save & Run All (Commit)*; outputs land in /kaggle/working."),
+        )
+    ),
+    *(
+        NotebookSpec(
+            name=name,
+            title=title,
+            description=description,
+            run=[PIPELINE_CONFIG_CELL.format(smoke=smoke, hours=hours, stages=ROUND2_STAGES, resume="/kaggle/input"),
+                 "!{sys.executable} -m hw4.pipeline", SUMMARY_CELL, ROUND2_SUMMARY_CELL],
+        )
+        for name, title, smoke, hours, description in (
+            ("20_round2_smoke", "20 Round 2 - SMOKE check", "1", "1",
+             ("Round-2 stages on tiny subsets, continuing from the full round-1 output (Add Input -> Notebook "
+              "Output of *10 Overnight pipeline*). Target: about 15-20 minutes.")),
+            ("20_round2", "20 Round 2 - full run", "0", "4",
+             ("Round 2 (targeted data for N-ROUND, D-MUL10, F-MIXED; run C; fixed acceptance rule) on top of the "
+              "full round-1 output (Add Input -> Notebook Output of *10 Overnight pipeline*). About 2-2.5 h. "
+              "Writes submission_round2.csv only if C passes the rule; submission_single.csv is not touched.")),
         )
     ),
 ]
@@ -128,6 +162,8 @@ def build(spec: NotebookSpec) -> nbformat.NotebookNode:
         cells.append(new_code_cell("\n".join(spec.install)))
     cells.extend(new_code_cell(command) for command in spec.run)
     cells.append(new_code_cell('!ls -la "$OUT_DIR" | head -30'))
+    for index, cell in enumerate(cells):
+        cell.id = f"{spec.name}-{index}"  # stable ids: rebuilding does not change unchanged notebooks
     notebook = new_notebook(cells=cells)
     notebook.metadata["kernelspec"] = {"name": "python3", "display_name": "Python 3", "language": "python"}
     return notebook

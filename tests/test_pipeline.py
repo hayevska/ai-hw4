@@ -8,8 +8,16 @@ from hw4 import pipeline
 from hw4.config import SMOKE
 from hw4.data import resolve_data_dir
 from hw4.pipeline import (
-    Ctx, StageSpec, choose_base, estimate_test_minutes, expand_strategies, parse_stages, pick_best, run_stage,
-    single_candidates, val_accuracies,
+    Ctx,
+    StageSpec,
+    choose_base,
+    estimate_test_minutes,
+    expand_strategies,
+    parse_stages,
+    pick_best,
+    run_stage,
+    single_candidates,
+    val_accuracies,
 )
 
 
@@ -169,3 +177,48 @@ def test_upload_tag_prefers_the_submitted_adapter(tmp_path, monkeypatch):
     (tmp_path / "s6b_refresh").mkdir()
     (tmp_path / "s6b_refresh" / "stage_manifest.json").write_text(json.dumps({"info": {"single": "sft_B__sft"}}))
     assert pipeline.upload_tag(ctx, accs) == "sft_B"
+
+
+def test_find_run_root_handles_nested_kaggle_inputs(tmp_path):
+    run = tmp_path / "input" / "notebook-output" / "working"
+    (run / "results").mkdir(parents=True)
+    (run / "results" / "summary.json").write_text("{}")
+    assert pipeline.find_run_root(tmp_path / "input") == run
+    assert pipeline.find_run_root(tmp_path / "input" / "missing") is None
+
+
+def test_round2_run_never_becomes_submission_single(tmp_path, monkeypatch):
+    for name, acc in (("sft_A__sft", 0.98), ("sft_C__sft", 0.99)):
+        _metrics(tmp_path, name, acc)
+    assert "sft_C__sft" not in pipeline.round1_accuracies(_ctx(tmp_path))
+    produced = []
+    monkeypatch.setattr(pipeline, "runtime_for", lambda ctx, tag: {"model": "gemma", "spec": "hf:float16res"})
+    monkeypatch.setattr(pipeline, "_produce", lambda ctx, name, filename, info: produced.append(name) or
+                        (tmp_path / filename).write_text("id,answer\na,1\n") or True)
+    assert pipeline.s6_final(_ctx(tmp_path))["single"] == "sft_A__sft"
+
+
+def test_runtime_for_reads_the_round2_manifest(tmp_path):
+    run = {"base": "gemma", "status": "completed", "precision": "float16res", "adapter": "a/sft_C/final"}
+    (tmp_path / "r3_sft_c").mkdir()
+    (tmp_path / "r3_sft_c" / "stage_manifest.json").write_text(json.dumps({"info": {"runs": {"sft_C": run}}}))
+    assert pipeline.runtime_for(_ctx(tmp_path), "sft_C") == {"model": "gemma", "spec": "hf:float16res",
+                                                             "adapter": "a/sft_C/final"}
+    assert pipeline.runtime_for(_ctx(tmp_path), "sft_A") is None
+
+
+def test_r5_skips_test_when_c_is_rejected(tmp_path, monkeypatch):
+    (tmp_path / "r4_eval_c").mkdir()
+    (tmp_path / "r4_eval_c" / "stage_manifest.json").write_text(
+        json.dumps({"info": {"decision": {"accepted": False}}}))
+    ctx = _ctx(tmp_path)
+    ctx.smoke = False
+    monkeypatch.setattr(pipeline, "run_on_test", lambda *a: pytest.fail("test must not run"))
+    assert pipeline.r5_round2(ctx)["accepted"] is False
+    assert not (tmp_path / "submission_round2.csv").exists()
+
+
+def test_teacher_job_is_skipped_once_finished(tmp_path, monkeypatch):
+    (tmp_path / "teacher_x_passrate.csv").write_text("skill,n,solved,pass_rate\n")
+    monkeypatch.setattr(pipeline, "run_job", lambda *a, **k: pytest.fail("must not rerun"))
+    assert pipeline.teacher_job(_ctx(tmp_path), tmp_path, "x", [], ["hf:float16"], gpu=0)

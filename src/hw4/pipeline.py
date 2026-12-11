@@ -16,6 +16,12 @@ marked done is skipped on rerun unless it is selected explicitly):
   s2_prompting  extra prompting strategies (fewshot, plan) on val; self-consistency only for the best config
   s6b_refresh   s6 again, in case s2 found a better config (reuses existing test predictions)
   s7_upload     adapter behind submission_single.csv to the HF Hub (optional)
+Round 2 (targeted data for the weakest skills of sft_A; never touches submission_single.csv):
+  r1_teacher    targeted synthetic problems + held-out set; teacher x16 on weak-skill train problems
+  r2_rational   answer-conditioned teacher samples for problems still unsolved (all skills)
+  r3_sft_c      LoRA run C (sft_A data + r1 + r2), same settings as sft_A
+  r4_eval_c     C on val and on the synthetic held-out set vs sft_A; fixed acceptance rule
+  r5_round2     if accepted: C greedy on test -> submission_round2.csv
 Selection always uses val accuracy, never test.
 
 Usage: python -m hw4.pipeline [--budget-hours 10] [--stages s4,s5]   (SMOKE=1 for the small run)
@@ -42,10 +48,24 @@ from typing import Any
 
 import pandas as pd
 
+from hw4 import round2
 from hw4.config import (
-    DEFAULT_MODEL, HF_PRECISIONS, MODELS, SC_MIN_GAIN, SC_TEMPERATURE, TEACHER_MODEL, RunSizes, is_smoke, out_dir, run_sizes,
+    DEFAULT_MODEL,
+    HF_PRECISIONS,
+    HOLDOUT_SEED,
+    MODELS,
+    SC_MIN_GAIN,
+    SC_TEMPERATURE,
+    TARGETED_SEED,
+    TEACHER_MODEL,
+    WEAK_SKILLS,
+    RunSizes,
+    is_smoke,
+    out_dir,
+    run_sizes,
 )
-from hw4.data import REPO_ROOT, VAL_SIZE, load_sample_submission, load_test
+from hw4.data import REPO_ROOT, VAL_SIZE, load_sample_submission, load_test, load_train, split_train_val
+from hw4.evaluate import score
 from hw4.infer import DERIVED, SINGLE_PASS, finalize, pred_path
 from hw4.make_submission import FALLBACK_ANSWER, build_submission, check_submission
 
@@ -60,6 +80,10 @@ SMOKE_CHECK_CAP_MIN = (15, 8)
 TORCHAO_MIN_VERSION = (0, 16)
 MAX_SINGLE_ATTEMPTS = 3
 VLLM_VENV = Path(os.environ.get("HW4_VLLM_VENV", "/tmp/vllm-env"))
+TEACHER_STAGES = ("s3", "r1", "r2")
+ROUND2_TAG = "sft_C"  # never chosen for submission_single.csv
+ROUND2_FILE = "submission_round2.csv"
+SFT_MANIFESTS = (("s4_sft",), ("r3_sft_c",))
 
 
 class StageError(RuntimeError):
@@ -205,7 +229,7 @@ def sc_k_for(ctx: Ctx, tag: str) -> int:
 
 
 def infer_args(ctx: Ctx, model: str, tag: str, spec: str, split: str, strategies: list[str],
-               shard: tuple[int, int] = (0, 1), adapter: str | None = None) -> list[str]:
+               shard: tuple[int, int] = (0, 1), adapter: str | None = None, rows_csv: Path | None = None) -> list[str]:
     limit = ctx.sizes.val_rows if split == "val" else ctx.sizes.test_rows
     args = ["hw4.infer", "--model", model, "--tag", tag, "--backend", spec, "--split", split,
             "--strategies", ",".join(strategies), "--k", str(sc_k_for(ctx, tag)), "--out-dir", str(ctx.root),
@@ -214,6 +238,8 @@ def infer_args(ctx: Ctx, model: str, tag: str, spec: str, split: str, strategies
         args += ["--limit", str(limit)]
     if adapter:
         args += ["--adapter", adapter]
+    if rows_csv:
+        args += ["--rows-csv", str(rows_csv)]
     return args
 
 
@@ -297,7 +323,8 @@ def runtime_for(ctx: Ctx, tag: str) -> dict | None:
     if tag in MODELS:
         spec = backends(ctx).get(tag, {}).get("spec") or f"hf:{HF_PRECISIONS[-1]}"
         return {"model": tag, "spec": spec}
-    run = load_json(ctx.path("s4_sft", "stage_manifest.json")).get("info", {}).get("runs", {}).get(tag)
+    runs = [load_json(ctx.path(*m, "stage_manifest.json")).get("info", {}).get("runs", {}) for m in SFT_MANIFESTS]
+    run = next((r[tag] for r in runs if tag in r), None)
     if not run or run.get("status") not in ("completed", "time_cap"):
         return None
     return {"model": run["base"], "spec": f"hf:{run['precision']}", "adapter": run["adapter"]}
@@ -405,7 +432,8 @@ def s0_smoke(ctx: Ctx) -> dict:
     chosen: dict[str, Any] = {
         m: {"spec": f"hf:{p}" if p else None, "hf_dtype": p} for m, p in zip(models, precisions)
     }
-    chosen["teacher"] = _teacher_backend(ctx) if ctx.wants("s3") else previous.get("teacher", "hf:float16")
+    wants_teacher = any(ctx.wants(sid) for sid in TEACHER_STAGES)
+    chosen["teacher"] = _teacher_backend(ctx) if wants_teacher else previous.get("teacher", "hf:float16")
     ctx.path("s0_smoke").mkdir(parents=True, exist_ok=True)
     ctx.path("s0_smoke", "backends.json").write_text(json.dumps(chosen, indent=2))
     if not usable_models(ctx):
@@ -471,23 +499,33 @@ def s2_prompting(ctx: Ctx) -> dict:
 # ---------------------------------------------------------------- S3
 
 
-def _teacher(ctx: Ctx, source: str, gpu: int, samples: int, keep: int) -> bool:
-    out = ctx.path("s3_teacher")
-    if (out / f"teacher_{source}_passrate.csv").exists():
+def teacher_specs(ctx: Ctx) -> list[str]:
+    """Teacher backends to try in order; installs the vLLM venv if S0 chose vLLM in an earlier session."""
+    spec = backends(ctx).get("teacher", "hf:float16")
+    if spec.startswith("vllm") and not (VLLM_VENV / "bin" / "python").exists() and not install_vllm(ctx):
+        spec = "hf:float16"
+    return [spec] + (["hf:float16"] if spec != "hf:float16" else [])
+
+
+def teacher_job(ctx: Ctx, out: Path, name: str, args: list[str], specs: list[str], gpu: int) -> bool:
+    """One ``hw4.teacher`` run writing ``teacher_<name>_*`` into ``out``; done once its pass-rate file exists."""
+    if (out / f"teacher_{name}_passrate.csv").exists():
         return True
-    specs = [backends(ctx).get("teacher", "hf:float16")]
-    if specs[0] != "hf:float16":
-        specs.append("hf:float16")
     for spec in specs:
-        args = ["hw4.teacher", "--source", source, "--backend", spec, "--samples", str(samples),
-                "--keep", str(keep), "--out-dir", str(out)]
-        if source == "synth":
-            args += ["--synth-csv", str(out / "synth.csv")]
-        elif ctx.sizes.train_rows:
-            args += ["--limit", str(ctx.sizes.train_rows)]
-        if run_job(ctx, f"teacher_{source}_{spec.split(':')[0]}", args, gpu=gpu, python=python_for(spec)) == 0:
+        command = ["hw4.teacher", *args, "--name", name, "--backend", spec, "--out-dir", str(out)]
+        if run_job(ctx, f"teacher_{name}_{spec.split(':')[0]}", command, gpu=gpu, python=python_for(spec)) == 0:
             return True
     return False
+
+
+def _teacher(ctx: Ctx, source: str, gpu: int, samples: int, keep: int, specs: list[str]) -> bool:
+    out = ctx.path("s3_teacher")
+    args = ["--source", source, "--samples", str(samples), "--keep", str(keep)]
+    if source == "synth":
+        args += ["--synth-csv", str(out / "synth.csv")]
+    elif ctx.sizes.train_rows:
+        args += ["--limit", str(ctx.sizes.train_rows)]
+    return teacher_job(ctx, out, source, args, specs, gpu)
 
 
 def s3_teacher(ctx: Ctx) -> dict:
@@ -496,10 +534,10 @@ def s3_teacher(ctx: Ctx) -> dict:
     if not synth_csv.exists():
         run_job(ctx, "synth", ["hw4.synth", "--out", str(synth_csv), "--per-skill", str(ctx.sizes.synth_per_skill)],
                 gpu=None)
-    samples = ctx.sizes.teacher_samples
+    samples, specs = ctx.sizes.teacher_samples, teacher_specs(ctx)
     real_ok, synth_ok = run_on_gpus(ctx, [
-        lambda gpu: _teacher(ctx, "real", gpu, samples, keep=2),
-        lambda gpu: _teacher(ctx, "synth", gpu, max(1, samples // 2), keep=1),
+        lambda gpu: _teacher(ctx, "real", gpu, samples, keep=2, specs=specs),
+        lambda gpu: _teacher(ctx, "synth", gpu, max(1, samples // 2), keep=1, specs=specs),
     ])
     info: dict[str, Any] = {"real": bool(real_ok), "synth": bool(synth_ok)}
     for source in ("real", "synth"):
@@ -618,7 +656,7 @@ def s6_final(ctx: Ctx) -> dict:
     sc:     self-consistency variant of the single config, only if it beats it on val by more than
             SC_MIN_GAIN (saves the long test run otherwise) -> copy of submission_single.csv
     """
-    accs = val_accuracies(ctx)
+    accs = round1_accuracies(ctx)
 
     def runnable(name: str) -> bool:
         return runtime_for(ctx, tag_of(name)) is not None
@@ -667,6 +705,11 @@ def single_candidates(accs: dict[str, float], runnable: Callable[[str], bool], d
     return [*chain, default]
 
 
+def round1_accuracies(ctx: Ctx) -> dict[str, float]:
+    """Val accuracies without the round-2 run (it may only reach test through r4's acceptance rule)."""
+    return {n: a for n, a in val_accuracies(ctx).items() if tag_of(n) != ROUND2_TAG}
+
+
 def upload_tag(ctx: Ctx, accs: dict[str, float]) -> str | None:
     """The SFT run behind submission_single.csv; otherwise the SFT run with the best greedy val accuracy."""
     for stage in ("s6b_refresh", "s6_final"):
@@ -678,7 +721,7 @@ def upload_tag(ctx: Ctx, accs: dict[str, float]) -> str | None:
 
 
 def s7_upload(ctx: Ctx) -> dict:
-    accs = val_accuracies(ctx)
+    accs = round1_accuracies(ctx)
     tag = upload_tag(ctx, accs)
     if tag is None:
         return {"status": "skipped: no SFT run"}
@@ -693,6 +736,156 @@ def s7_upload(ctx: Ctx) -> dict:
     return {"adapter": tag, "rc": rc, "log": _tail(ctx.path("logs", "s7_upload.log"), 1)}
 
 
+# ---------------------------------------------------------------- round 2 (r1..r5)
+
+
+def _synth_csv(ctx: Ctx, name: str, per_skill: int, seed: int, extra: list[str]) -> Path:
+    path = ctx.path("r1_teacher", f"{name}.csv")
+    if not path.exists():
+        rc = run_job(ctx, f"synth_{name}", ["hw4.synth", "--targeted", "--per-skill", str(per_skill), "--seed",
+                                            str(seed), "--out", str(path), *extra], gpu=None)
+        if rc != 0:
+            raise RuntimeError(f"synthetic {name} generation failed (rc={rc})")
+    return path
+
+
+def _limit(ctx: Ctx) -> list[str]:
+    return ["--limit", str(ctx.sizes.train_rows)] if ctx.sizes.train_rows else []
+
+
+def _passrates(out: Path, names: list[str]) -> dict:
+    tables = {n: out / f"teacher_{n}_passrate.csv" for n in names}
+    return {n: pd.read_csv(p).to_dict("records") for n, p in tables.items() if p.exists()}
+
+
+def r1_teacher(ctx: Ctx) -> dict:
+    """Targeted synthetic problems and held-out set; teacher x16 on the weak-skill train problems."""
+    out = ctx.path("r1_teacher")
+    out.mkdir(parents=True, exist_ok=True)
+    targeted = _synth_csv(ctx, "targeted", ctx.sizes.targeted_per_skill, TARGETED_SEED, [])
+    holdout = _synth_csv(ctx, "synth_eval", ctx.sizes.holdout_per_skill, HOLDOUT_SEED,
+                         ["--prefix", "hold", "--exclude-csv", str(targeted)])
+    specs = teacher_specs(ctx)
+    weak_args = ["--source", "real", "--skills", ",".join(WEAK_SKILLS), "--samples", str(ctx.sizes.weak_samples),
+                 "--keep", str(ctx.sizes.weak_keep), "--distinct", *_limit(ctx)]
+    synth_args = ["--source", "synth", "--synth-csv", str(targeted), "--samples",
+                  str(max(1, ctx.sizes.teacher_samples // 2)), "--keep", "1"]
+    ok = run_on_gpus(ctx, [lambda gpu: teacher_job(ctx, out, "weak_real", weak_args, specs, gpu),
+                           lambda gpu: teacher_job(ctx, out, "targeted", synth_args, specs, gpu)])
+    info = {"targeted_rows": len(pd.read_csv(targeted)), "holdout_rows": len(pd.read_csv(holdout)),
+            "passrate": _passrates(out, ["weak_real", "targeted"])}
+    if not all(ok):
+        raise StageError(f"teacher jobs did not finish: {ok}", info)
+    return info
+
+
+def r2_rational(ctx: Ctx) -> dict:
+    """Answer-conditioned samples for real problems unsolved in s3 and r1, and for unsolved targeted problems."""
+    out, r1 = ctx.path("r2_rational"), ctx.path("r1_teacher")
+    out.mkdir(parents=True, exist_ok=True)
+    specs = teacher_specs(ctx)
+    samples = str(ctx.sizes.rationalize_samples)
+    real_args = ["--source", "real", "--rationalize", "--samples", samples, "--keep", "2", "--distinct",
+                 "--exclude-solved", str(ctx.path("s3_teacher", "teacher_real_status.csv")),
+                 str(r1 / "teacher_weak_real_status.csv"), *_limit(ctx)]
+    synth_args = ["--source", "synth", "--synth-csv", str(r1 / "targeted.csv"), "--rationalize", "--samples",
+                  samples, "--keep", "1", "--exclude-solved", str(r1 / "teacher_targeted_status.csv")]
+    ok = run_on_gpus(ctx, [lambda gpu: teacher_job(ctx, out, "rational_real", real_args, specs, gpu),
+                           lambda gpu: teacher_job(ctx, out, "rational_targeted", synth_args, specs, gpu)])
+    info = {"passrate": _passrates(out, ["rational_real", "rational_targeted"])}
+    if not all(ok):
+        raise StageError(f"teacher jobs did not finish: {ok}", info)
+    return info
+
+
+def r3_sft_c(ctx: Ctx) -> dict:
+    """Run C: assembled data, the base model and precision of sft_A, all other settings unchanged."""
+    out = ctx.path("r3_sft_c")
+    reference = load_json(ctx.path("s4_sft", "stage_manifest.json")).get("info", {}).get("runs", {}).get("sft_A")
+    if not reference:
+        raise RuntimeError("sft_A not found in s4_sft (restore the round-1 output first)")
+    sources = {
+        "real": round2.read_jsonl(ctx.path("s3_teacher", "teacher_real.jsonl")),
+        "weak_real": round2.read_jsonl(ctx.path("r1_teacher", "teacher_weak_real.jsonl")),
+        "targeted": round2.read_jsonl(ctx.path("r1_teacher", "teacher_targeted.jsonl")),
+        "rational_real": round2.read_jsonl(ctx.path("r2_rational", "teacher_rational_real.jsonl")),
+        "rational_targeted": round2.read_jsonl(ctx.path("r2_rational", "teacher_rational_targeted.jsonl")),
+    }
+    records, counts = round2.assemble_sft_c(sources, ctx.sizes.weak_keep)
+    data = out / "train_C.jsonl"
+    round2.write_jsonl(records, data)
+    counts.to_csv(out / "data_counts.csv", index=False)
+    meta = _train(ctx, ROUND2_TAG, reference["base"], [str(data)], reference["precision"], gpu=0)
+    run = {"base": reference["base"], "status": meta.get("status"), "precision": meta.get("precision"),
+           "adapter": str(ctx.path("adapters", ROUND2_TAG, "final")), "data": [str(data)], "rc": meta.get("rc"),
+           "steps": meta.get("steps"), "final_loss": meta.get("final_loss"), "minutes": meta.get("minutes"),
+           "train_tokens": meta.get("train_tokens"), "examples": len(records)}
+    info = {"runs": {ROUND2_TAG: run}, "examples_per_part": counts.groupby("part")["examples"].sum().to_dict()}
+    if run["status"] not in ("completed", "time_cap"):
+        raise StageError(f"run C did not finish (rc={run['rc']})", info)
+    return info
+
+
+def _scored(ctx: Ctx, tag: str, split: str, gold: pd.DataFrame) -> pd.DataFrame | None:
+    path = pred_path(ctx.root, tag, "sft", split)
+    if not path.exists():
+        return None
+    preds = pd.read_csv(path, dtype=str, keep_default_na=False)
+    return score(preds, gold[gold["id"].isin(set(preds["id"]))])
+
+
+def r4_eval_c(ctx: Ctx) -> dict:
+    """C greedy on val; A and C greedy on the synthetic held-out set; the fixed acceptance rule."""
+    runtime_c, runtime_a = runtime_for(ctx, ROUND2_TAG), runtime_for(ctx, "sft_A")
+    if runtime_c is None or runtime_a is None:
+        raise RuntimeError("run C or sft_A is missing")
+    holdout = ctx.path("r1_teacher", "synth_eval.csv")
+
+    def job(tag: str, runtime: dict, split: str, gpu: int) -> int:
+        rows_csv = holdout if split == "synth_eval" else None
+        args = infer_args(ctx, runtime["model"], tag, runtime["spec"], split, ["sft"], adapter=runtime["adapter"],
+                          rows_csv=rows_csv)
+        return run_job(ctx, f"r4_{tag}_{split}", args, gpu=gpu)
+
+    codes = run_on_gpus(ctx, [
+        lambda gpu: [job(ROUND2_TAG, runtime_c, "val", gpu), job(ROUND2_TAG, runtime_c, "synth_eval", gpu)],
+        lambda gpu: job("sft_A", runtime_a, "synth_eval", gpu),
+    ])
+    finalize(ctx.root, ROUND2_TAG, ["sft"], "val", ctx.sizes.val_rows)
+    val_gold = split_train_val(load_train())[1]
+    synth_gold = pd.read_csv(holdout, dtype=str, keep_default_na=False)
+    val_a, val_c = _scored(ctx, "sft_A", "val", val_gold), _scored(ctx, ROUND2_TAG, "val", val_gold)
+    if val_a is None or val_c is None:
+        raise RuntimeError(f"val predictions missing for A or C (rc={codes})")
+    synth_a = _scored(ctx, "sft_A", "synth_eval", synth_gold)
+    synth_c = _scored(ctx, ROUND2_TAG, "synth_eval", synth_gold)
+    decision = round2.decide(val_a, val_c, synth_a, synth_c)
+    out = ctx.path("r4_eval_c")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "round2_report.json").write_text(json.dumps(decision.as_dict(), indent=2, ensure_ascii=False))
+    pd.DataFrame(decision.facts["per_skill_val"]).to_csv(out / "per_skill_val_A_vs_C.csv", index=False)
+    if synth_a is not None and synth_c is not None:
+        holdout_a = synth_a[synth_a["id"].isin(set(synth_c["id"]))]
+        round2.per_skill_counts(holdout_a, synth_c).to_csv(out / "per_skill_synth_eval_A_vs_C.csv", index=False)
+    note(f"r4: run C {'ACCEPTED' if decision.accepted else 'REJECTED'} {decision.checks}")
+    return {"rc": codes, "decision": decision.as_dict()}
+
+
+def r5_round2(ctx: Ctx) -> dict:
+    """C greedy on test -> submission_round2.csv, only if r4 accepted C (SMOKE runs it anyway, as a check)."""
+    decision = load_json(ctx.path("r4_eval_c", "stage_manifest.json")).get("info", {}).get("decision", {})
+    accepted = bool(decision.get("accepted"))
+    if not accepted and not ctx.smoke:
+        return {"status": "skipped: run C rejected by the acceptance rule, sft_A stays", "accepted": False}
+    runtime = runtime_for(ctx, ROUND2_TAG)
+    if runtime is None:
+        raise RuntimeError("run C is missing")
+    if "sft" not in run_on_test(ctx, runtime, ROUND2_TAG, ["sft"]):
+        raise RuntimeError("test predictions of run C incomplete")
+    write_submission(ctx, ROUND2_TAG, "sft", ROUND2_FILE)
+    return {"accepted": accepted, "file": ROUND2_FILE, "smoke_forced": ctx.smoke and not accepted}
+
+
 # Estimates and caps in minutes as (full, smoke); reserve = time kept for later stages.
 STAGES = [
     StageSpec("s0_smoke", s0_smoke, (12, 6), (40, 15), (90, 6)),
@@ -704,6 +897,11 @@ STAGES = [
     StageSpec("s2_prompting", s2_prompting, (20, 4), (90, 10), (45, 4)),
     StageSpec("s6b_refresh", s6_final, (1, 1), (24 * 60, 24 * 60), (15, 3)),
     StageSpec("s7_upload", s7_upload, (1, 1), (15, 3), (0, 0)),
+    StageSpec("r1_teacher", r1_teacher, (20, 4), (60, 10), (100, 8)),
+    StageSpec("r2_rational", r2_rational, (12, 3), (40, 8), (90, 6)),
+    StageSpec("r3_sft_c", r3_sft_c, (60, 4), (130, 12), (30, 4)),
+    StageSpec("r4_eval_c", r4_eval_c, (10, 4), (30, 10), (15, 2)),
+    StageSpec("r5_round2", r5_round2, (14, 3), (45, 10), (0, 0)),
 ]
 
 
@@ -753,6 +951,7 @@ def write_summary(ctx: Ctx) -> None:
         val_accuracy=val_accuracies(ctx),
         backends=backends(ctx),
         chosen=final.get("info", {}),
+        round2={sid: stages[sid].get("info", {}) for sid in ("r4_eval_c", "r5_round2") if sid in stages},
         failures={n: s.get("error") or s["status"] for n, s in stages.items() if s.get("status") != "done"},
         throughput=[json.loads(line) for line in stats_path.read_text().splitlines()] if stats_path.exists() else [],
     )
@@ -778,15 +977,30 @@ def write_experiment_log(ctx: Ctx) -> None:
     pd.DataFrame(rows).to_csv(ctx.path("results", "experiment_log.csv"), index=False)
 
 
+def find_run_root(folder: Path, max_depth: int = 3) -> Path | None:
+    """``folder`` or the nearest folder below it holding an earlier run (``results/summary.json``)."""
+    level = [folder]
+    for _ in range(max_depth + 1):
+        for candidate in level:
+            if (candidate / "results" / "summary.json").is_file():
+                return candidate
+        level = sorted(child for parent in level if parent.is_dir() for child in parent.iterdir() if child.is_dir())
+    return None
+
+
 def restore(resume_dir: Path | None, root: Path) -> None:
-    """Copy outputs of an earlier session (attached as Kaggle input) into the working dir."""
+    """Copy outputs of an earlier session (attached as Kaggle input) into the working dir.
+
+    Kaggle may nest the attached output one or two folders deep; the run folder is searched for.
+    """
     if resume_dir is None:
         return
-    if not resume_dir.is_dir():
-        note(f"resume dir {resume_dir} not found, starting fresh")
+    source = find_run_root(resume_dir) if resume_dir.is_dir() else None
+    if source is None:
+        note(f"resume dir {resume_dir}: no earlier run found (results/summary.json), starting fresh")
         return
-    shutil.copytree(resume_dir, root, dirs_exist_ok=True)
-    note(f"restored earlier outputs from {resume_dir}")
+    shutil.copytree(source, root, dirs_exist_ok=True)
+    note(f"restored earlier outputs from {source}")
 
 
 def parse_stages(text: str | None) -> set[str] | None:
@@ -806,7 +1020,7 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=out_dir())
     parser.add_argument("--resume-dir", type=Path, default=os.environ.get("HW4_RESUME_DIR") or None)
     parser.add_argument("--stages", default=os.environ.get("HW4_STAGES", ""),
-                        help="comma separated stage ids (s0,s1,s3,s4,s5,s6,s2,s6b,s7); selected stages always rerun")
+                        help="comma separated stage ids (s0..s7, r1..r5); selected stages always rerun")
     args = parser.parse_args()
     root = args.out_dir
     root.mkdir(parents=True, exist_ok=True)
