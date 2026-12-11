@@ -5,8 +5,9 @@ loss scaler, gradient checkpointing, loss only on the assistant answer.
 Precision ``float16res`` (default) keeps Gemma 3's residual stream in fp32 to
 avoid fp16 overflow (see ``hw4.backends``); ``bfloat16`` is the slow fallback.  The adapter is
 saved after every epoch (``epoch<N>/``) and at the end (``final/``).
-If the loss is non-finite for ``NAN_PATIENCE`` micro-batches in a row the run
-aborts with exit code 3 so the caller can retry with another precision.
+If the loss is non-finite for ``NAN_PATIENCE`` micro-batches in a row, or the
+loss scaler skips ``OVERFLOW_PATIENCE`` optimizer steps in a row (inf gradients),
+the run aborts with exit code 3 so the caller can retry with another precision.
 
 Example: python -m hw4.sft --base mamay --data a.jsonl --out-dir adapters/A --precision float16
 """
@@ -30,6 +31,8 @@ from hw4.prompts import sft_messages
 log = logging.getLogger(__name__)
 NAN_EXIT_CODE = 3
 NAN_PATIENCE = 3
+OVERFLOW_PATIENCE = 12
+DENSE_LOG_STEPS = 20  # runs this short log every step
 IGNORE_INDEX = -100
 LORA_TARGETS = r"^(?!.*(vision|multi_modal)).*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
 
@@ -159,7 +162,8 @@ def train(cfg: TrainConfig) -> dict:
     amp_dtype = torch.float16 if use_scaler else getattr(torch, cfg.precision)
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     out = Path(cfg.out_dir)
-    state = {"step": 0, "epochs_done": 0, "losses": [], "bad": 0, "stopped": "completed", "tokens": 0}
+    state = {"step": 0, "epochs_done": 0, "losses": [], "bad": 0, "stopped": "completed", "tokens": 0,
+             "skipped": 0, "skipped_in_row": 0}
     model.train()
     state["train_start"] = time.monotonic()
     log.info("model and data ready in %.0fs", state["train_start"] - start)
@@ -185,10 +189,10 @@ def train(cfg: TrainConfig) -> dict:
                 continue
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(params, 1.0)
-            scaler.step(optimizer)
-            scaler.update()
-            optimizer.zero_grad(set_to_none=True)
-            scheduler.step()
+            if not _optimizer_step(optimizer, scaler, scheduler, state):
+                if state["skipped_in_row"] >= OVERFLOW_PATIENCE:
+                    state["stopped"] = "nan"
+                    return _finish(model, tokenizer, out, cfg, state, start)
             state["step"] += 1
             _log_progress(state, cfg, total_steps, start, scheduler)
             if state["step"] >= total_steps:
@@ -203,13 +207,30 @@ def train(cfg: TrainConfig) -> dict:
     return _finish(model, tokenizer, out, cfg, state, start)
 
 
+def _optimizer_step(optimizer: Any, scaler: Any, scheduler: Any, state: dict) -> bool:
+    """One optimizer step through the loss scaler; False if it was skipped because of inf gradients."""
+    scale = scaler.get_scale()
+    scaler.step(optimizer)
+    scaler.update()
+    optimizer.zero_grad(set_to_none=True)
+    if scaler.is_enabled() and scaler.get_scale() < scale:
+        state["skipped"] += 1
+        state["skipped_in_row"] += 1
+        return False
+    state["skipped_in_row"] = 0
+    scheduler.step()
+    return True
+
+
 def _log_progress(state: dict, cfg: TrainConfig, total: int, start: float, scheduler: Any) -> None:
-    if state["step"] % cfg.log_every and state["step"] != total:
+    every = 1 if total <= DENSE_LOG_STEPS else cfg.log_every
+    if state["step"] % every and state["step"] not in (1, total):
         return
-    recent = state["losses"][-cfg.log_every * cfg.grad_accum :]
+    recent = state["losses"][-every * cfg.grad_accum :]
     elapsed = time.monotonic() - state["train_start"]
-    log.info("step %d/%d loss %.4f lr %.2e %.0fs %.0f tok/s", state["step"], total, sum(recent) / max(1, len(recent)),
-             scheduler.get_last_lr()[0], elapsed, state["tokens"] / max(elapsed, 1e-6))
+    log.info("step %d/%d loss %.4f lr %.2e skipped %d %.0fs %.0f tok/s", state["step"], total,
+             sum(recent) / max(1, len(recent)), scheduler.get_last_lr()[0], state["skipped"], elapsed,
+             state["tokens"] / max(elapsed, 1e-6))
 
 
 def _finish(model: Any, tokenizer: Any, out: Path, cfg: TrainConfig, state: dict, start: float) -> dict:
@@ -225,6 +246,7 @@ def _finish(model: Any, tokenizer: Any, out: Path, cfg: TrainConfig, state: dict
         "final_loss": round(sum(tail) / len(tail), 4) if tail else None,
         "minutes": round((time.monotonic() - start) / 60, 1),
         "train_tokens": state["tokens"],
+        "skipped_steps": state["skipped"],
     }
     out.mkdir(parents=True, exist_ok=True)
     (out / "train_meta.json").write_text(json.dumps(meta, indent=2))
