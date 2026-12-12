@@ -91,11 +91,25 @@ single skill loses more than 1 row. The synthetic held-out result is reported bu
 |-------|----------|---------------------------|---------------|
 | 1 | `notebooks/20_round2_smoke.ipynb` | `SMOKE="1"`, `STAGES="s0,r1,r2,r3,r4,r5"`, `RESUME_DIR="/kaggle/input"`, budget 1 h | ~15-20 min |
 | 2 | `notebooks/20_round2.ipynb` | `SMOKE="0"`, `STAGES="s0,r1,r2,r3,r4,r5"`, `RESUME_DIR="/kaggle/input"`, budget 4 h | ~2 h |
+| 3 (optional) | `notebooks/21_round2_test_candidate.ipynb` | `SMOKE="0"`, `STAGES="r5"`, `RESUME_DIR="/kaggle/input"`, `ROUND2_FORCE_TEST="1"`, budget 1 h; input: output of notebook 2 only | ~15 min |
 
 Both: same Kaggle settings as above, plus Add Input → *Notebook Output* of the full
 `10_overnight_pipeline` version (attach only that one output: `RESUME_DIR` is searched up to 3 folders deep
 for `results/summary.json`, the first match is restored). In SMOKE mode r5 runs on 20 test rows even if C is
-rejected (to check the code path); in the full run it runs only if C is accepted.
+rejected (to check the code path); in the full run it runs only if C is accepted, or with
+`ROUND2_FORCE_TEST="1"` (notebook 3), which writes `submission_round2.csv` and marks it in
+`r5_round2/stage_manifest.json` as "candidate, rejected by rule: <failed checks>".
+
+Upload run C to its own Hugging Face repo (private; needs `huggingface_hub` and a write `HF_TOKEN`):
+
+```bash
+PYTHONPATH=src .venv/bin/python -m hw4.hf_upload --adapter kaggle_out_round2/adapters/sft_C/final \
+    --meta kaggle_out_round2/adapters/sft_C/train_meta.json --base gemma --val-acc 0.9867 \
+    --data-counts kaggle_out_round2/r3_sft_c/data_counts.csv --decision kaggle_out_round2/r4_eval_c/round2_report.json \
+    --repo-name hw4-ukrainian-math-lora-c --card-out results/model_card_sft_C.md
+```
+
+Round-2 tables and figure: add `--round2-dir kaggle_out_round2` to `scripts/make_report_assets.py`.
 
 | stage | content | outputs | est. full |
 |-------|---------|---------|-----------|

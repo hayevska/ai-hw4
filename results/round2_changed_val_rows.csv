@@ -1,0 +1,10 @@
+skill,statement,gold,prediction_A,prediction_C,result
+N-ROUND,Округли число 963 до десятків.,960,963,970,both wrong
+N-DIVREM,Знайди остачу від ділення 298 на 12.,10,10,5,only A right
+N-DIVREM,Знайди остачу від ділення 46 на 12.,10,10,11,only A right
+N-DIVREM,Знайди остачу від ділення 222 на 8.,6,6,7,only A right
+D-MUL10,Обчисли: 138 : 10,69/5,13.8,69/5,only C right
+D-MUL10,Обчисли: 287 : 10,287/10,28.7,287/10,only C right
+F-MIXED,Виділи цілу частину неправильного дробу 91/10.,9,1,9,only C right
+N-ROUND,Округли число 6755 до десятків.,6760,6800,6760,only C right
+N-ROUND,Округли число 6153 до сотень.,6200,6100,6200,only C right

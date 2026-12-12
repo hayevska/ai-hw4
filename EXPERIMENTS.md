@@ -112,3 +112,56 @@ D-MUL10 in train minus val: whole-number dividend with `:` -> fraction answer in
 Round-1 synthetic teacher pass (teacher_synth.jsonl): N-ROUND tens 10/68, hundreds 19/66, thousands 39/66;
 D-MUL10 whole-number division 4/67, decimal division 68/68, decimal multiplication 65/65.
 Merging the round-1 weak-skill samples by distinct program: 146 samples -> 95.
+
+## Run 2026-12-12 (round 2, `notebooks/20_round2.ipynb`)
+
+- code: commit not recorded in the outputs; Kaggle 2x T4; `SMOKE=0`, budget 4 h, `STAGES=s0,r1,r2,r3,r4,r5`, resumed from the
+  2026-12-11 output; outputs in `kaggle_out_round2/`; `submission_single.csv` byte-identical to round 1
+- acceptance rule (fixed before the run): C correct val rows >= sft_A - 1; weak-skill val rows (31) >= sft_A + 2;
+  no skill loses more than 1 val row
+
+### Stage timings
+
+| stage | status | minutes | jobs |
+|---|---|---|---|
+| s0_smoke | done | 1.3 | vLLM venv; model checks reused |
+| r1_teacher | done | 18.9 | synth 0.0 + 0.0; teacher weak_real (x16) 10.4 on GPU 0, targeted (x2) 18.8 on GPU 1 |
+| r2_rational | done | 24.3 | rational_real 3.0 on GPU 0, rational_targeted 24.3 on GPU 1 |
+| r3_sft_c | done | 50.4 | sft_C float16res, one T4 |
+| r4_eval_c | done | 5.5 | C val 2.7; A held-out 2.9; C held-out 2.8 |
+| r5_round2 | done | 0.0 | skipped: C rejected |
+
+Pipeline end: 140 min of the 240 min budget left.
+
+### Teacher and data
+
+| job | problems | solved | kept examples |
+|---|---|---|---|
+| weak_real (x16, up to 3 distinct) | D-MUL10 48, F-MIXED 27, N-ROUND 48 | 42, 16, 35 | 160 |
+| targeted (x2, keep 1) | 600 per skill | D-MUL10 422, F-MIXED 435, N-ROUND 247 | 1104 |
+| rational_real (x4, up to 2 distinct) | 47 (D-MUL10 6, F-MIXED 11, F-REDUCE 1, N-DIVREM 14, N-ROUND 12, P-PCT 3) | 36 (6, 11, 0, 14, 2, 3) | 66 |
+| rational_targeted (x4, keep 1) | D-MUL10 178, F-MIXED 165, N-ROUND 353 | 178, 163, 64 | 405 |
+
+Run C data (`r3_sft_c/data_counts.csv`): real 2118, real_weak 162, rational_real 66, targeted 1104,
+rational_targeted 405; total 3855 examples. SFT: 482 steps (4 skipped by the fp16 loss scaler),
+1368348 train tokens, final loss 0.1017, 50.2 min; settings as sft_A.
+
+### Results (greedy, same rows)
+
+| set | sft_A | C | only A right | only C right | McNemar exact p |
+|---|---|---|---|---|---|
+| val (300) | 294 (0.9800) | 296 (0.9867) | 3 | 5 | 0.73 |
+| val, weak skills (31) | 25 (0.8065) | 30 (0.9677) | 0 | 5 | 0.06 |
+| synthetic held-out (300, seed 2042) | 193 (0.6433) | 281 (0.9367) | 10 | 98 | <0.001 |
+
+Per skill (val): D-MUL10 10 -> 12, F-MIXED 6 -> 7, N-ROUND 9 -> 11, N-DIVREM 11 -> 8 (of 11); all other skills equal.
+Held-out per skill: D-MUL10 77 -> 100, F-MIXED 44 -> 100, N-ROUND 72 -> 81 (of 100).
+
+Decision: REJECTED; failed check `no_skill_loses_more_than_1_row` (N-DIVREM -3); passed
+`val_correct_C_at_least_A_minus_1` (+2) and `weak_rows_gain_at_least_2` (+5).
+
+N-DIVREM rows lost by C (`results/round2_changed_val_rows.csv`): "остача від ділення 46 на 12" gold 10, C 11;
+"222 на 8" gold 6, C 7; "298 на 12" gold 10, C 5. C programs on these rows: `Fraction(a, b).numerator % b`
+(3 of 11 N-DIVREM val programs; sft_A: 0 of 11, `a % b`). The same pattern occurs in 11 of the 50 round-1
+N-DIVREM teacher samples, which are in both A's and C's training data; the 27 rationalized N-DIVREM samples do
+not contain it. Both wrong: N-ROUND "963 до десятків" gold 960, A 963, C 970.

@@ -1,0 +1,4 @@
+skill,n,a_correct,c_correct,c_minus_a
+N-ROUND,100,72,81,9
+D-MUL10,100,77,100,23
+F-MIXED,100,44,100,56

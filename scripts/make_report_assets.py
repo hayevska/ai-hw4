@@ -254,18 +254,21 @@ def fig_strategies(study: pd.DataFrame, path: Path) -> None:
     plt.close(fig)
 
 
-def fig_per_skill(table: pd.DataFrame, before: str, after: str, path: Path) -> None:
+def fig_per_skill(table: pd.DataFrame, before: str, after: str, path: Path,
+                  title: str = "Per-skill accuracy before and after SFT",
+                  labels: tuple[str, str] | None = None) -> None:
+    labels = labels or (f"before: {before} (best prompting)", f"after: {after}")
     data = table[["skill", "n", before, after]].sort_values([after, before], ascending=False).reset_index(drop=True)
     fig, ax = plt.subplots(figsize=(6.0, 6.4), dpi=150)
     y = range(len(data))
     ax.hlines(y, data[before], data[after], color="#d0d0d0", linewidth=1.2, zorder=1)
-    ax.scatter(data[before], y, s=22, color=ORANGE, label=f"before: {before} (best prompting)", zorder=2)
-    ax.scatter(data[after], y, s=22, color=BLUE, label=f"after: {after}", zorder=3)
+    ax.scatter(data[before], y, s=22, color=ORANGE, label=labels[0], zorder=2)
+    ax.scatter(data[after], y, s=22, color=BLUE, label=labels[1], zorder=3)
     ax.set_yticks(list(y), data["skill"], fontsize=7)
     ax.invert_yaxis()
     ax.set_xlim(0, 1.03)
     ax.set_xlabel(f"val accuracy per skill ({data.n.min()}-{data.n.max()} rows per skill)", fontsize=8, color=INK)
-    ax.set_title("Per-skill accuracy before and after SFT", fontsize=9, color=INK, loc="left")
+    ax.set_title(title, fontsize=9, color=INK, loc="left")
     ax.xaxis.grid(color="#e6e6e6", linewidth=0.6)
     ax.legend(frameon=False, fontsize=7, loc="lower left")
     _style(ax)
@@ -298,6 +301,51 @@ def fig_ablation(table: pd.DataFrame, path: Path) -> None:
     plt.close(fig)
 
 
+# ---------------------------------------------------------------- round 2 (sft_A vs run C)
+
+
+def round2_changed_rows(run: Run, root: Path) -> pd.DataFrame:
+    """Val rows where sft_A and C differ, plus rows both got wrong."""
+    def scored(tag: str) -> pd.DataFrame:
+        preds = pd.read_csv(root / "preds" / f"{tag}__sft__val.csv", dtype=str, keep_default_na=False)
+        return score(preds, run.val)
+
+    both = scored("sft_A").merge(scored("sft_C")[["id", "prediction", "correct"]], on="id", suffixes=("_A", "_C"))
+    rows = both[(both["correct_A"] != both["correct_C"]) | ~both["correct_A"]].copy()
+    rows["result"] = rows.apply(lambda r: "both wrong" if not (r.correct_A or r.correct_C)
+                                else ("only A right" if r.correct_A else "only C right"), axis=1)
+    columns = ["skill", "statement", "answer", "prediction_A", "prediction_C", "result"]
+    return rows[columns].rename(columns={"answer": "gold"}).sort_values(["result", "skill"]).reset_index(drop=True)
+
+
+def round2_assets(run: Run, root: Path, out: Path, figures: Path) -> None:
+    """Tables and the per-skill figure of round 2 from a round-2 output folder."""
+    report = json.loads((root / "r4_eval_c" / "round2_report.json").read_text())
+    skills = pd.DataFrame(report["per_skill_val"]).sort_values(["c_minus_a", "skill"]).reset_index(drop=True)
+    skills.to_csv(out / "round2_per_skill_val_A_vs_C.csv", index=False)
+    holdout = pd.read_csv(root / "r4_eval_c" / "per_skill_synth_eval_A_vs_C.csv")
+    holdout.to_csv(out / "round2_per_skill_holdout_A_vs_C.csv", index=False)
+    changed = round2_changed_rows(run, root)
+    changed.to_csv(out / "round2_changed_val_rows.csv", index=False)
+    counts = pd.read_csv(root / "r3_sft_c" / "data_counts.csv")
+    parts = counts.pivot_table(index="skill", columns="part", values="examples", aggfunc="sum", fill_value=0)
+    parts.reset_index().to_csv(out / "round2_train_examples_by_part.csv", index=False)
+    summary = pd.DataFrame([
+        {"set": name, "A_correct": report[key]["A"]["correct"], "C_correct": report[key]["C"]["correct"],
+         "n": report[key]["C"]["n"], "only_A_right": report[key]["paired"]["only_A_right"],
+         "only_C_right": report[key]["paired"]["only_C_right"],
+         "mcnemar_exact_p": report[key]["paired"]["mcnemar_exact_p"]}
+        for key, name in (("val", "val"), ("weak_val", "val, weak skills"), ("synthetic_holdout", "synthetic held-out"))
+        if report.get(key)
+    ])
+    checks = pd.DataFrame([{"check": k, "passed": v} for k, v in report["checks"].items()])
+    (out / "round2_A_vs_C.md").write_text("\n".join(md_table(t) for t in (summary, checks, skills, holdout, changed)))
+    accuracy = skills.assign(sft_A=skills["a_correct"] / skills["n"], sft_C=skills["c_correct"] / skills["n"])
+    fig_per_skill(accuracy, "sft_A", "sft_C", figures / "round2_per_skill_A_vs_C.png",
+                  title="Per-skill val accuracy: sft_A vs run C (round 2)",
+                  labels=("sft_A (round 1)", "run C (round 2)"))
+
+
 # ---------------------------------------------------------------- driver
 
 def best_prompting(run: Run) -> str:
@@ -309,6 +357,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Tables and figures from a pipeline output folder.")
     parser.add_argument("--run-dir", type=Path, default=Path("kaggle_out"))
     parser.add_argument("--out", type=Path, default=Path("results"))
+    parser.add_argument("--round2-dir", type=Path, default=None, help="round-2 output folder (optional)")
     args = parser.parse_args()
     matplotlib.use("Agg")
     out, figures = args.out, args.out / "figures"
@@ -341,7 +390,9 @@ def main() -> None:
     fig_strategies(study, figures / "strategy_comparison.png")
     fig_per_skill(skills, before, chosen, figures / "per_skill_before_after.png")
     fig_ablation(runs, figures / "ablation_AB.png")
-    print(f"wrote tables to {out} and 3 figures to {figures}")
+    if args.round2_dir:
+        round2_assets(run, args.round2_dir, out, figures)
+    print(f"wrote tables to {out} and figures to {figures}")
 
 
 if __name__ == "__main__":
