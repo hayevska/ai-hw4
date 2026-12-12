@@ -871,19 +871,34 @@ def r4_eval_c(ctx: Ctx) -> dict:
     return {"rc": codes, "decision": decision.as_dict()}
 
 
+def round2_status(decision: dict) -> str:
+    """Manifest label of the round-2 test file: accepted, or a candidate with the failed checks."""
+    if decision.get("accepted"):
+        return "accepted by the rule"
+    failed = [name for name, ok in decision.get("checks", {}).items() if not ok] or ["no r4 decision"]
+    return f"candidate, rejected by rule: {', '.join(failed)}"
+
+
 def r5_round2(ctx: Ctx) -> dict:
-    """C greedy on test -> submission_round2.csv, only if r4 accepted C (SMOKE runs it anyway, as a check)."""
+    """C greedy on test -> submission_round2.csv (never submission_single.csv).
+
+    Runs if r4 accepted C; otherwise only with ``HW4_ROUND2_FORCE_TEST=1`` (or in SMOKE mode, as a check),
+    and the manifest then marks the file as a candidate rejected by the failed rule checks.
+    """
     decision = load_json(ctx.path("r4_eval_c", "stage_manifest.json")).get("info", {}).get("decision", {})
     accepted = bool(decision.get("accepted"))
-    if not accepted and not ctx.smoke:
-        return {"status": "skipped: run C rejected by the acceptance rule, sft_A stays", "accepted": False}
+    forced = os.environ.get("HW4_ROUND2_FORCE_TEST") == "1"
+    status = round2_status(decision)
+    if not (accepted or forced or ctx.smoke):
+        return {"status": f"skipped: {status}; sft_A stays", "accepted": False}
     runtime = runtime_for(ctx, ROUND2_TAG)
     if runtime is None:
         raise RuntimeError("run C is missing")
     if "sft" not in run_on_test(ctx, runtime, ROUND2_TAG, ["sft"]):
         raise RuntimeError("test predictions of run C incomplete")
     write_submission(ctx, ROUND2_TAG, "sft", ROUND2_FILE)
-    return {"accepted": accepted, "file": ROUND2_FILE, "smoke_forced": ctx.smoke and not accepted}
+    return {"status": status, "accepted": accepted, "forced": forced and not accepted, "file": ROUND2_FILE,
+            "smoke_forced": ctx.smoke and not accepted}
 
 
 # Estimates and caps in minutes as (full, smoke); reserve = time kept for later stages.

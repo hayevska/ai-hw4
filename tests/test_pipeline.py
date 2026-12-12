@@ -222,3 +222,23 @@ def test_teacher_job_is_skipped_once_finished(tmp_path, monkeypatch):
     (tmp_path / "teacher_x_passrate.csv").write_text("skill,n,solved,pass_rate\n")
     monkeypatch.setattr(pipeline, "run_job", lambda *a, **k: pytest.fail("must not rerun"))
     assert pipeline.teacher_job(_ctx(tmp_path), tmp_path, "x", [], ["hf:float16"], gpu=0)
+
+
+def test_r5_forced_run_marks_the_file_as_rejected_candidate(tmp_path, monkeypatch):
+    checks = {"weak_rows_gain_at_least_2": True, "no_skill_loses_more_than_1_row": False}
+    decision = {"accepted": False, "checks": checks}
+    (tmp_path / "r4_eval_c").mkdir()
+    (tmp_path / "r4_eval_c" / "stage_manifest.json").write_text(json.dumps({"info": {"decision": decision}}))
+    (tmp_path / "submission_single.csv").write_text("id,answer\na,1\n")
+    ctx = _ctx(tmp_path)
+    ctx.smoke = False
+    written = []
+    monkeypatch.setenv("HW4_ROUND2_FORCE_TEST", "1")
+    monkeypatch.setattr(pipeline, "runtime_for", lambda ctx, tag: {"model": "gemma", "spec": "hf:float16res"})
+    monkeypatch.setattr(pipeline, "run_on_test", lambda ctx, runtime, tag, strategies: ["sft"])
+    monkeypatch.setattr(pipeline, "write_submission", lambda ctx, tag, strategy, name: written.append((tag, name)))
+    info = pipeline.r5_round2(ctx)
+    assert info["status"] == "candidate, rejected by rule: no_skill_loses_more_than_1_row"
+    assert info["forced"] and not info["accepted"]
+    assert written == [("sft_C", "submission_round2.csv")]
+    assert (tmp_path / "submission_single.csv").read_text() == "id,answer\na,1\n"
