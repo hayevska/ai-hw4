@@ -25,3 +25,14 @@ kaggle_out/
 kaggle_out_old_*/
 kaggle_out_round2/
 kaggle_out_round2_test/
+
+# report style examples (local only)
+report_examples/
+
+# local env / caches
+.venv/
+.claude/settings.local.json
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
