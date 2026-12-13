@@ -93,8 +93,8 @@ single skill loses more than 1 row. The synthetic held-out result is reported bu
 | 2 | `notebooks/20_round2.ipynb` | `SMOKE="0"`, `STAGES="s0,r1,r2,r3,r4,r5"`, `RESUME_DIR="/kaggle/input"`, budget 4 h | ~2 h |
 | 3 (optional) | `notebooks/21_round2_test_candidate.ipynb` | `SMOKE="0"`, `STAGES="r5"`, `RESUME_DIR="/kaggle/input"`, `ROUND2_FORCE_TEST="1"`, budget 1 h; input: output of notebook 2 only | ~15 min |
 
-Both: same Kaggle settings as above, plus Add Input → *Notebook Output* of the full
-`10_overnight_pipeline` version (attach only that one output: `RESUME_DIR` is searched up to 3 folders deep
+All: same Kaggle settings as above. Notebooks 1-2: Add Input → *Notebook Output* of the full
+`10_overnight_pipeline` version; notebook 3: the output of notebook 2 instead (attach only that one output: `RESUME_DIR` is searched up to 3 folders deep
 for `results/summary.json`, the first match is restored). In SMOKE mode r5 runs on 20 test rows even if C is
 rejected (to check the code path); in the full run it runs only if C is accepted, or with
 `ROUND2_FORCE_TEST="1"` (notebook 3), which writes `submission_round2.csv` and marks it in
@@ -111,15 +111,18 @@ PYTHONPATH=src .venv/bin/python -m hw4.hf_upload --adapter kaggle_out_round2/ada
 
 Round-2 tables and figure: add `--round2-dir kaggle_out_round2` to `scripts/make_report_assets.py`.
 
-| stage | content | outputs | est. full |
-|-------|---------|---------|-----------|
-| s0 | vLLM venv for the teacher (model checks are reused from round 1) | `s0_smoke/backends.json` | 2 min |
-| r1 | 600 targeted problems per weak skill (seed 1042) + 100 held-out per skill (seed 2042, disjoint by skill and numbers); teacher x16 on weak-skill train problems (keep up to 3 distinct programs) on GPU 0, teacher x2 on targeted problems on GPU 1 | `r1_teacher/{targeted,synth_eval}.csv`, `teacher_{weak_real,targeted}*` | 15-20 min |
-| r2 | answer-conditioned teacher samples for real problems unsolved in s3 and r1 (all skills) and for unsolved targeted problems; programs that write the given answer are rejected | `r2_rational/teacher_rational_{real,targeted}*` | 10-15 min |
-| r3 | run C: round-1 real data with the weak skills merged (r1 + s3, distinct programs) + r2 + targeted; sft_A settings | `r3_sft_c/{train_C.jsonl,data_counts.csv}`, `adapters/sft_C/` | 55-65 min |
-| r4 | C greedy on val; A and C greedy on the held-out set; acceptance rule | `r4_eval_c/{round2_report.json,per_skill_*.csv}` | 8 min |
-| r5 | if accepted: C greedy on test | `submission_round2.csv` | 12 min |
+| stage | content | outputs | est. full | 2026-12-12 |
+|-------|---------|---------|-----------|------------|
+| s0 | vLLM venv for the teacher (model checks are reused from round 1) | `s0_smoke/backends.json` | 2 min | 1.3 min |
+| r1 | 600 targeted problems per weak skill (seed 1042) + 100 held-out per skill (seed 2042, disjoint by skill and numbers); teacher x16 on weak-skill train problems (keep up to 3 distinct programs) on GPU 0, teacher x2 on targeted problems on GPU 1 | `r1_teacher/{targeted,synth_eval}.csv`, `teacher_{weak_real,targeted}*` | 15-20 min | 18.9 min |
+| r2 | answer-conditioned teacher samples for real problems unsolved in s3 and r1 (all skills) and for unsolved targeted problems; programs that write the given answer are rejected | `r2_rational/teacher_rational_{real,targeted}*` | 10-15 min | 24.3 min |
+| r3 | run C: round-1 real data with the weak skills merged (r1 + s3, distinct programs) + r2 + targeted; sft_A settings | `r3_sft_c/{train_C.jsonl,data_counts.csv}`, `adapters/sft_C/` | 55-65 min | 50.4 min |
+| r4 | C greedy on val; A and C greedy on the held-out set; acceptance rule | `r4_eval_c/{round2_report.json,per_skill_*.csv}` | 8 min | 5.5 min |
+| r5 | if accepted, or with `ROUND2_FORCE_TEST=1`: C greedy on test | `submission_round2.csv` | 12 min | skipped (rejected); forced in notebook 3 |
 
-Download `r1_teacher/`, `r2_rational/`, `r3_sft_c/`, `r4_eval_c/`, `submission_round2.csv` (if any),
-`results/`, `logs/`, `pipeline.log` into a new `kaggle_out/` (move the round-1 folder to `kaggle_out_round1/` first)
-and check: `PYTHONPATH=src .venv/bin/python -m hw4.make_submission --check kaggle_out/submission_round2.csv`.
+Download the output of notebook 2 into `kaggle_out_round2/` and of notebook 3 into `kaggle_out_round2_test/`
+(round 1 stays in `kaggle_out/`), then check:
+`PYTHONPATH=src .venv/bin/python -m hw4.make_submission --check kaggle_out_round2_test/submission_round2.csv`.
+
+Report figures: `scripts/make_report_assets.py` writes them to `results/figures/`; copies with descriptive
+names are in `images/`.

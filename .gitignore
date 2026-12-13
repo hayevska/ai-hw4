@@ -24,3 +24,4 @@ build/
 kaggle_out/
 kaggle_out_old_*/
 kaggle_out_round2/
+kaggle_out_round2_test/

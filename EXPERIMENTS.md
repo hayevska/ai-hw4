@@ -165,3 +165,20 @@ N-DIVREM rows lost by C (`results/round2_changed_val_rows.csv`): "остача �
 (3 of 11 N-DIVREM val programs; sft_A: 0 of 11, `a % b`). The same pattern occurs in 11 of the 50 round-1
 N-DIVREM teacher samples, which are in both A's and C's training data; the 27 rationalized N-DIVREM samples do
 not contain it. Both wrong: N-ROUND "963 до десятків" gold 960, A 963, C 970.
+
+## Round-2 forced test run (`notebooks/21_round2_test_candidate.ipynb`)
+
+- config: `SMOKE=0`, `STAGES=r5`, `RESUME_DIR=/kaggle/input` (input: round-2 output only), `ROUND2_FORCE_TEST=1`
+- run C greedy on test despite the rule rejection; r5 marks the file as "candidate, rejected by rule:
+  no_skill_loses_more_than_1_row"; `submission_single.csv` not written
+- output: `submission_round2.csv` (format check OK, 3561 rows); answers differ from `submission_single.csv`
+  on 116 of 3561 test rows
+
+## Final submissions (Kaggle, both selected as the two final submissions)
+
+| file | model | decoding | val (300) | public LB |
+|---|---|---|---|---|
+| `submission_single.csv` | gemma-3-4b-it + LoRA sft_A (round 1) | greedy, program executed | 0.9800 | 0.97284 |
+| `submission_round2.csv` | gemma-3-4b-it + LoRA run C (round 2, forced test run) | greedy, program executed | 0.9867 | 0.97659 |
+
+Hugging Face adapters: `hayevska/hw4-ukrainian-math-lora` (sft_A), `hayevska/hw4-ukrainian-math-lora-c` (run C).
