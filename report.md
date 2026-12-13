@@ -1,5 +1,5 @@
 ---
-title: Homework 4 -- Ukrainian Grade-5 Math with a 4B Model
+title: Homework 4 -- Ukrainian School Math with Small LLMs
 author: Yustyna Hayevska
 course: Artificial Intelligence · UCU
 date: 2026-12-13
